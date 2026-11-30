@@ -13,6 +13,7 @@ import { useConfirm } from "../components/ConfirmDialog";
 import ErrorToast from "../components/ErrorToast";
 import Modal from "../components/Modal";
 import PrintOnPrinter from "../components/PrintOnPrinter";
+import { setUnsavedWork } from "../lib/appUpdate";
 import { SkeletonRows } from "../components/Skeleton";
 import { SuggestionSources } from "../components/SuggestionSources";
 import {
@@ -217,6 +218,7 @@ export default function OrdenProduccionDetalle() {
   const [colores, setColores] = useState<{ cara1: ColorRow[]; cara2: ColorRow[] }>({ cara1: [], cara2: [] });
   const [headerDraft, setHeaderDraft] = useState({ quantityPlanned: "", measure: "", notes: "", alertThresholdKg: "", clientId: "" });
   const [dirty, setDirty] = useState(false);
+  const [deletingRoll, setDeletingRoll] = useState<number | null>(null);
   const [rollDraft, setRollDraft] = useState<Record<string, string>>({});
   // Rollos madre escaneados para la fila que se está cargando, EN ORDEN. En
   // Extrusión/Impresión siempre es uno solo (el insumo se consume entero);
@@ -280,9 +282,35 @@ export default function OrdenProduccionDetalle() {
     enabled: suggestionsEnabled,
   });
 
+  // Si Gestión está editando la hoja (dirty), un refresco de la OP (llegó un
+  // rollo de planta, volvió a la pestaña) no le pisa lo que tipeó y no
+  // guardó; se resincroniza al guardar o al abrir otra OP (revisión 2026-11-30).
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+  const syncedOrderRef = useRef<number | null>(null);
+  // La app no se actualiza sola mientras haya algo sin guardar, y avisa
+  // antes de cerrar o recargar con rollos por confirmar.
+  useEffect(() => {
+    const key = `op-${orderId}`;
+    setUnsavedWork(key, dirty || pendingRolls.length > 0);
+    const warn = (e: BeforeUnloadEvent) => {
+      if (pendingRolls.length > 0 || dirtyRef.current) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => {
+      window.removeEventListener("beforeunload", warn);
+      setUnsavedWork(key, false);
+    };
+  }, [orderId, dirty, pendingRolls.length]);
+
   // Sincroniza los borradores locales cuando llega/cambia la OP del server.
   useEffect(() => {
     if (!order) return;
+    if (dirtyRef.current && syncedOrderRef.current === order.id) return;
+    syncedOrderRef.current = order.id;
     const specs = { ...(order.specs ?? {}) } as Record<string, any>;
     // Si la OP ya nace con Medidas cargadas (ej. viene de un pedido) pero
     // nunca se guardaron Ancho/Largo, hay que precargarlos igual que cuando
@@ -1156,13 +1184,21 @@ export default function OrdenProduccionDetalle() {
     }
   }
 
+  // Borrar un rollo no se deshace: se pide confirmación y se evita el doble toque.
   async function handleDeleteRoll(rollId: number) {
+    if (deletingRoll !== null) return;
+    const roll = (order?.rolls ?? []).find((r: any) => r.id === rollId);
+    const code = roll ? `${ROLL_CODE_PREFIX[roll.station as OpStation] ?? ""}-${roll.stationSequence}` : "este rollo";
+    if (!(await confirm(`¿Borrar ${code}? No se puede deshacer.`, { title: "¿Borrar rollo?", tone: "danger" }))) return;
     setError(null);
+    setDeletingRoll(rollId);
     try {
       await api.deleteProductionRoll(orderId, rollId);
       queryClient.invalidateQueries({ queryKey: ["productionOrder", orderId] });
-    } catch {
-      setError("No se pudo borrar el rollo");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudo borrar el rollo");
+    } finally {
+      setDeletingRoll(null);
     }
   }
 
@@ -1304,7 +1340,8 @@ export default function OrdenProduccionDetalle() {
   }
 
   async function handleDeleteAttachment(attachmentId: number) {
-    if (!confirm("¿Borrar este adjunto?")) return;
+    // `confirm` es el diálogo propio (asíncrono): sin el await borraba sin preguntar.
+    if (!(await confirm("¿Borrar este adjunto?", { title: "¿Borrar adjunto?", tone: "danger" }))) return;
     setError(null);
     try {
       await api.deleteProductionOrderAttachment(orderId, attachmentId);

@@ -30,16 +30,37 @@ import { ensureProductColorsLoaded } from "./services/productColors";
 
 const app = express();
 
+// Detrás de nginx: la IP real del visitante viene en X-Forwarded-For (para
+// el registro de auditoría y los límites de intentos por IP).
+app.set("trust proxy", 1);
+app.disable("x-powered-by");
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  next();
+});
 app.use(cors());
 app.use(express.json());
 
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
-// Archivos subidos (avatars de clientes, adjuntos de pedidos, etc.). Sin
-// autenticación: son recursos públicos que el navegador pide directo en
-// <img src="/api/uploads/...">. En dev lo proxea Vite, en prod el servidor
-// estático debe reenviar /api/* a la API.
-app.use("/api/uploads", express.static(path.join(__dirname, "..", "uploads")));
+// Solo las fotos de clientes son públicas (el navegador las pide directo en
+// <img src="/api/uploads/clients/...">). Los adjuntos de pedidos y de OPs ya
+// NO se sirven acá: se bajan con sesión por sus rutas /download. Y solo se
+// entregan imágenes, con nosniff y una CSP que impide ejecutar nada aunque
+// alguien suba un archivo disfrazado (revisión de seguridad 2026-11-30).
+const IMAGE_EXT = /\.(png|jpe?g|jfif|webp)$/i;
+app.use(
+  "/api/uploads/clients",
+  (req, res, next) => (IMAGE_EXT.test(req.path) ? next() : res.status(404).end()),
+  express.static(path.join(__dirname, "..", "uploads", "clients"), {
+    setHeaders: (res) => {
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+    },
+  })
+);
 
 app.use("/api/auth", authRouter);
 app.use("/api/clients", clientsRouter);

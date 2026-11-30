@@ -3,7 +3,7 @@ import bcrypt from "bcryptjs";
 import { z } from "zod";
 import { Prisma } from "../generated/prisma/client";
 import { prisma } from "../prisma";
-import { requireAuth, requireRole, ROLES } from "../middleware/auth";
+import { invalidateUserAuthCache, requireAuth, requireRole, ROLES } from "../middleware/auth";
 
 export const usersRouter = Router();
 usersRouter.use(requireAuth);
@@ -35,6 +35,19 @@ const ROLE_VALUES = [
   "auditor",
 ] as const;
 
+/**
+ * Solo un super_admin puede crear, editar, desactivar o reactivar a otro
+ * super_admin, o dar ese rol. Antes un admin podía cambiarle la clave al
+ * super_admin y quedarse con el control total (revisión 2026-11-30).
+ */
+function superAdminOnly(actorRole: string, targetRole?: string | null, newRole?: string | null): string | null {
+  if (actorRole === "super_admin") return null;
+  if (targetRole === "super_admin" || newRole === "super_admin") {
+    return "Solo un super administrador puede gestionar usuarios super administradores";
+  }
+  return null;
+}
+
 usersRouter.get("/", async (_req, res) => {
   const users = await prisma.user.findMany({ select: USER_SELECT, orderBy: { name: "asc" } });
   res.json(users);
@@ -50,6 +63,8 @@ const createUserSchema = z.object({
 usersRouter.post("/", async (req, res) => {
   const parsed = createUserSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+  const denied = superAdminOnly(req.user!.role, null, parsed.data.role);
+  if (denied) return res.status(403).json({ error: denied });
 
   try {
     const passwordHash = await bcrypt.hash(parsed.data.password, 10);
@@ -87,15 +102,25 @@ usersRouter.patch("/:id", async (req, res) => {
 
   const user = await prisma.user.findUnique({ where: { id: userId } });
   if (!user) return res.status(404).json({ error: "Usuario no encontrado" });
+  const denied = superAdminOnly(req.user!.role, user.role, parsed.data.role);
+  if (denied) return res.status(403).json({ error: denied });
 
   const { password, ...rest } = parsed.data;
+  // Cambiar clave, rol o email cierra las sesiones abiertas de ese usuario.
+  const closesSessions =
+    !!password || (rest.role !== undefined && rest.role !== user.role) || (rest.email !== undefined && rest.email !== user.email);
 
   try {
     const updated = await prisma.user.update({
       where: { id: userId },
-      data: { ...rest, ...(password ? { passwordHash: await bcrypt.hash(password, 10) } : {}) },
+      data: {
+        ...rest,
+        ...(password ? { passwordHash: await bcrypt.hash(password, 10) } : {}),
+        ...(closesSessions ? { tokenVersion: { increment: 1 } } : {}),
+      },
       select: USER_SELECT,
     });
+    invalidateUserAuthCache(userId);
     res.json(updated);
   } catch (err) {
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
@@ -119,8 +144,15 @@ usersRouter.delete("/:id", async (req, res) => {
 
   const user = await prisma.user.findUnique({ where: { id: userId } });
   if (!user) return res.status(404).json({ error: "Usuario no encontrado" });
+  const denied = superAdminOnly(req.user!.role, user.role);
+  if (denied) return res.status(403).json({ error: denied });
 
-  const updated = await prisma.user.update({ where: { id: userId }, data: { active: false }, select: USER_SELECT });
+  const updated = await prisma.user.update({
+    where: { id: userId },
+    data: { active: false, tokenVersion: { increment: 1 } },
+    select: USER_SELECT,
+  });
+  invalidateUserAuthCache(userId);
   res.json(updated);
 });
 
@@ -133,7 +165,10 @@ usersRouter.post("/:id/reactivate", async (req, res) => {
 
   const user = await prisma.user.findUnique({ where: { id: userId } });
   if (!user) return res.status(404).json({ error: "Usuario no encontrado" });
+  const denied = superAdminOnly(req.user!.role, user.role);
+  if (denied) return res.status(403).json({ error: denied });
 
   const updated = await prisma.user.update({ where: { id: userId }, data: { active: true }, select: USER_SELECT });
+  invalidateUserAuthCache(userId);
   res.json(updated);
 });

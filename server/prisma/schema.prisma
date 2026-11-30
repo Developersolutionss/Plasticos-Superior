@@ -199,6 +199,10 @@ model User {
   name          String
   email         String            @unique
   passwordHash  String            @map("password_hash")
+  /// Sube cada vez que cambia la clave, el rol, el email o se desactiva el
+  /// usuario: las sesiones (JWT) emitidas antes dejan de valer al instante
+  /// (ver middleware/auth.ts). Revisión de seguridad 2026-11-30.
+  tokenVersion        Int       @default(0) @map("token_version")
   role          UserRole
   active        Boolean           @default(true)
   createdAt     DateTime          @default(now()) @map("created_at")

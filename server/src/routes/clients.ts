@@ -1,5 +1,6 @@
 import { Router } from "express";
 import multer from "multer";
+import crypto from "crypto";
 import path from "path";
 import fs from "fs";
 import { z } from "zod";
@@ -29,13 +30,17 @@ clientsRouter.use(requireVentas);
 const CLIENTS_UPLOADS_DIR = path.join(__dirname, "..", "..", "uploads", "clients");
 fs.mkdirSync(CLIENTS_UPLOADS_DIR, { recursive: true });
 
-/** Avatares de clientes: disco + servir estático (ver index.ts → /api/uploads). */
+const AVATAR_EXT: Record<string, string> = { "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp" };
+
+/** Avatares de clientes: disco + servir estático (ver index.ts → /api/uploads/clients). */
 const avatarUpload = multer({
   storage: multer.diskStorage({
     destination: CLIENTS_UPLOADS_DIR,
     filename: (_req, file, cb) => {
-      const unique = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-      cb(null, `${unique}${path.extname(file.originalname)}`);
+      // La extensión sale del tipo permitido, no del nombre que manda el
+      // navegador: así nunca se guarda un .html/.svg como "foto".
+      const ext = AVATAR_EXT[file.mimetype] ?? ".img";
+      cb(null, `${crypto.randomUUID()}${ext}`);
     },
   }),
   limits: { fileSize: 2 * 1024 * 1024 },

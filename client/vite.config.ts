@@ -8,7 +8,12 @@ export default defineConfig({
     react(),
     tailwindcss(),
     VitePWA({
-      registerType: "autoUpdate",
+      // "prompt" (no "autoUpdate"): con injectRegister false, en modo
+      // autoUpdate el service worker nuevo quedaba esperando hasta cerrar
+      // todas las pestañas, y los celulares con la app abierta seguían días
+      // en la versión vieja. En modo prompt, main.tsx recibe onNeedRefresh y
+      // activa la versión nueva él mismo (revisión 2026-11-30).
+      registerType: "prompt",
       // Se registra el service worker a mano en main.tsx (con
       // virtual:pwa-register) para poder forzar la recarga apenas hay una
       // versión nueva — el script auto-inyectado por defecto no lo hacía,
@@ -34,11 +39,14 @@ export default defineConfig({
         // El dashboard de stock se sirve stale-while-revalidate para que
         // siga siendo legible con conectividad intermitente en planta;
         // las mutaciones (POST/PATCH) nunca se cachean.
+        // NetworkFirst (no StaleWhileRevalidate): con señal, siempre el
+        // dato fresco (después de un despacho se veía el stock de antes);
+        // sin señal, la última copia guardada.
         runtimeCaching: [
           {
             urlPattern: /\/api\/inventory/,
-            handler: "StaleWhileRevalidate",
-            options: { cacheName: "inventory-cache" },
+            handler: "NetworkFirst",
+            options: { cacheName: "inventory-cache", networkTimeoutSeconds: 5 },
           },
         ],
       },

@@ -4,7 +4,8 @@ import jwt from "jsonwebtoken";
 import crypto from "crypto";
 import { z } from "zod";
 import { prisma } from "../prisma";
-import { requireAuth } from "../middleware/auth";
+import { invalidateUserAuthCache, requireAuth } from "../middleware/auth";
+import { checkRateLimit } from "../services/rateLimiter";
 import { sendPasswordResetEmail } from "../services/email";
 import { generateQrCodeDataUrl, generateSecret, verifyToken } from "../services/totp";
 
@@ -14,6 +15,26 @@ const MAX_FAILED_ATTEMPTS = 5;
 const LOCKOUT_MINUTES = 15;
 const RESET_TOKEN_TTL_HOURS = 1;
 const FRONTEND_URL = process.env.FRONTEND_URL ?? "http://localhost:5173";
+
+/** Hash de relleno: se compara igual cuando el email no existe, para que el
+ * tiempo de respuesta no delate qué correos están registrados. */
+const DUMMY_HASH = bcrypt.hashSync("no-es-una-clave-real", 10);
+
+/** Límites de intentos (revisión de seguridad 2026-11-30): por IP y por email,
+ * para que no se pueda adivinar la clave o el código de doble factor sin
+ * parar, ni llenar a alguien de correos de recuperación. */
+function tooManyAttempts(req: { ip?: string }, kind: string, email: string, perIp: number, perEmail: number, windowMs: number) {
+  const ipOk = checkRateLimit(`auth:${kind}:ip:${req.ip ?? ""}`, perIp, windowMs);
+  const emailOk = checkRateLimit(`auth:${kind}:email:${email.toLowerCase()}`, perEmail, windowMs);
+  return !ipOk || !emailOk;
+}
+
+function signSession(user: { id: number; role: string; name: string; tokenVersion: number }) {
+  return jwt.sign({ userId: user.id, role: user.role, name: user.name, tv: user.tokenVersion }, process.env.JWT_SECRET as string, {
+    expiresIn: "12h",
+    algorithm: "HS256",
+  });
+}
 
 function hashToken(rawToken: string) {
   return crypto.createHash("sha256").update(rawToken).digest("hex");
@@ -32,8 +53,14 @@ authRouter.post("/login", async (req, res) => {
   }
 
   const { email, password, totpToken } = parsed.data;
+  if (tooManyAttempts(req, "login", email, 40, 15, 15 * 60_000)) {
+    return res.status(429).json({ error: "Demasiados intentos seguidos. Esperá unos minutos y volvé a probar." });
+  }
   const user = await prisma.user.findUnique({ where: { email } });
-  if (!user || !user.active) return res.status(401).json({ error: "Credenciales inválidas" });
+  if (!user || !user.active) {
+    await bcrypt.compare(password, DUMMY_HASH);
+    return res.status(401).json({ error: "Credenciales inválidas" });
+  }
 
   if (user.lockedUntil && user.lockedUntil > new Date()) {
     const minutesLeft = Math.ceil((user.lockedUntil.getTime() - Date.now()) / 60000);
@@ -41,7 +68,11 @@ authRouter.post("/login", async (req, res) => {
   }
 
   const validPassword = await bcrypt.compare(password, user.passwordHash);
-  if (!validPassword) {
+  // Un código de doble factor equivocado cuenta como intento fallido (si no,
+  // con la clave se podría probar códigos sin límite).
+  const badTotp =
+    validPassword && user.twoFactorEnabled && !!totpToken && !(await verifyToken(totpToken, user.twoFactorSecret!));
+  if (!validPassword || badTotp) {
     const attempts = user.failedLoginAttempts + 1;
     const lockingNow = attempts >= MAX_FAILED_ATTEMPTS;
     await prisma.user.update({
@@ -54,25 +85,16 @@ authRouter.post("/login", async (req, res) => {
     if (lockingNow) {
       return res.status(423).json({ error: `Cuenta bloqueada por ${LOCKOUT_MINUTES} minutos tras demasiados intentos fallidos.` });
     }
-    return res.status(401).json({ error: "Credenciales inválidas" });
+    return res.status(401).json({ error: badTotp ? "Código de verificación inválido" : "Credenciales inválidas" });
   }
 
-  if (user.twoFactorEnabled) {
-    if (!totpToken) {
-      return res.status(200).json({ requires2fa: true });
-    }
-    if (!(await verifyToken(totpToken, user.twoFactorSecret!))) {
-      return res.status(401).json({ error: "Código de verificación inválido" });
-    }
+  if (user.twoFactorEnabled && !totpToken) {
+    return res.status(200).json({ requires2fa: true });
   }
 
   await prisma.user.update({ where: { id: user.id }, data: { failedLoginAttempts: 0, lockedUntil: null } });
 
-  const token = jwt.sign(
-    { userId: user.id, role: user.role, name: user.name },
-    process.env.JWT_SECRET as string,
-    { expiresIn: "12h" }
-  );
+  const token = signSession(user);
 
   res.json({
     token,
@@ -96,9 +118,12 @@ const forgotPasswordSchema = z.object({ email: z.email() });
 authRouter.post("/forgot-password", async (req, res) => {
   const parsed = forgotPasswordSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+  const genericReply = { message: "Si el correo está registrado, te enviamos instrucciones para restablecer la contraseña." };
+  // Pocos correos por hora: misma respuesta, pero no se manda nada más.
+  if (tooManyAttempts(req, "forgot", parsed.data.email, 10, 3, 60 * 60_000)) return res.json(genericReply);
 
   const user = await prisma.user.findUnique({ where: { email: parsed.data.email } });
-  if (user) {
+  if (user && user.active) {
     const rawToken = crypto.randomBytes(32).toString("hex");
     await prisma.passwordResetToken.create({
       data: {
@@ -111,12 +136,12 @@ authRouter.post("/forgot-password", async (req, res) => {
     await sendPasswordResetEmail(user.email, resetUrl);
   }
 
-  res.json({ message: "Si el correo está registrado, te enviamos instrucciones para restablecer la contraseña." });
+  res.json(genericReply);
 });
 
 const resetPasswordSchema = z.object({
   token: z.string().min(1),
-  newPassword: z.string().min(6),
+  newPassword: z.string().min(8, "La contraseña debe tener al menos 8 caracteres"),
 });
 
 authRouter.post("/reset-password", async (req, res) => {
@@ -132,12 +157,14 @@ authRouter.post("/reset-password", async (req, res) => {
 
   const passwordHash = await bcrypt.hash(parsed.data.newPassword, 10);
   await prisma.$transaction([
+    // tokenVersion: las sesiones abiertas con la clave vieja dejan de valer.
     prisma.user.update({
       where: { id: resetToken.userId },
-      data: { passwordHash, failedLoginAttempts: 0, lockedUntil: null },
+      data: { passwordHash, failedLoginAttempts: 0, lockedUntil: null, tokenVersion: { increment: 1 } },
     }),
     prisma.passwordResetToken.update({ where: { id: resetToken.id }, data: { usedAt: new Date() } }),
   ]);
+  invalidateUserAuthCache(resetToken.userId);
 
   res.json({ message: "Contraseña actualizada correctamente" });
 });
@@ -169,6 +196,9 @@ authRouter.post("/2fa/setup", requireAuth, async (req, res) => {
 const totpSchema = z.object({ token: z.string().min(6).max(6) });
 
 authRouter.post("/2fa/verify", requireAuth, async (req, res) => {
+  if (!checkRateLimit(`auth:2fa:${req.user!.userId}`, 10, 15 * 60_000)) {
+    return res.status(429).json({ error: "Demasiados intentos seguidos. Esperá unos minutos." });
+  }
   const parsed = totpSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
@@ -184,6 +214,9 @@ authRouter.post("/2fa/verify", requireAuth, async (req, res) => {
 });
 
 authRouter.post("/2fa/disable", requireAuth, async (req, res) => {
+  if (!checkRateLimit(`auth:2fa:${req.user!.userId}`, 10, 15 * 60_000)) {
+    return res.status(429).json({ error: "Demasiados intentos seguidos. Esperá unos minutos." });
+  }
   const parsed = totpSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 

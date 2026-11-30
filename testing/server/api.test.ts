@@ -8406,3 +8406,77 @@ describe("impresión de etiquetas desde el celular (cola + puente de impresión)
     assert.ok(renderLabelZpl(label, { widthMm: 100, heightMm: 150 }).includes("^LL1199"));
   });
 });
+
+describe("seguridad (revisión 2026-11-30)", () => {
+  const created: number[] = [];
+  after(async () => {
+    if (created.length) await prisma.user.deleteMany({ where: { id: { in: created } } });
+  });
+  const mkUser = async (role: string) => {
+    const email = `seg-${role}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}@empresa.com`;
+    const res = await fetch(`${baseUrl}/api/users`, {
+      method: "POST",
+      headers: headersFor("super_admin"),
+      body: JSON.stringify({ name: `Seg ${role}`, email, password: "password123", role }),
+    });
+    assert.equal(res.status, 201);
+    const u = (await res.json()) as { id: number };
+    created.push(u.id);
+    return { id: u.id, email };
+  };
+
+  it("un admin no puede tocar ni crear super administradores; un super_admin sí", async () => {
+    const admin = await mkUser("admin");
+    const adminToken = await loginAs(admin.email);
+    const h = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" };
+    const superUser = await prisma.user.findFirstOrThrow({ where: { role: "super_admin", active: true } });
+    const patch = await fetch(`${baseUrl}/api/users/${superUser.id}`, { method: "PATCH", headers: h, body: JSON.stringify({ password: "hackeada123" }) });
+    assert.equal(patch.status, 403, "no le cambia la clave al super_admin");
+    assert.equal((await fetch(`${baseUrl}/api/users/${superUser.id}`, { method: "DELETE", headers: h })).status, 403);
+    const create = await fetch(`${baseUrl}/api/users`, {
+      method: "POST",
+      headers: h,
+      body: JSON.stringify({ name: "x", email: `x${Date.now()}@empresa.com`, password: "password123", role: "super_admin" }),
+    });
+    assert.equal(create.status, 403, "no crea super_admin");
+    const other = await mkUser("ventas_pedidos");
+    const promote = await fetch(`${baseUrl}/api/users/${other.id}`, { method: "PATCH", headers: h, body: JSON.stringify({ role: "super_admin" }) });
+    assert.equal(promote.status, 403, "no asciende a nadie a super_admin");
+    const ok = await fetch(`${baseUrl}/api/users/${other.id}`, { method: "PATCH", headers: h, body: JSON.stringify({ name: "Ventas Seg" }) });
+    assert.equal(ok.status, 200, "sí edita usuarios normales");
+  });
+
+  it("desactivar al usuario o cambiarle la clave cierra sus sesiones al instante (no a las 12 h)", async () => {
+    const u = await mkUser("ventas_pedidos");
+    const tok = await loginAs(u.email);
+    const me = () => fetch(`${baseUrl}/api/auth/me`, { headers: { Authorization: `Bearer ${tok}` } });
+    assert.equal((await me()).status, 200);
+    const pw = await fetch(`${baseUrl}/api/users/${u.id}`, { method: "PATCH", headers: headersFor("super_admin"), body: JSON.stringify({ password: "otraclave123" }) });
+    assert.equal(pw.status, 200);
+    assert.equal((await me()).status, 401, "la sesión con la clave vieja ya no vale");
+
+    const v = await mkUser("ventas_pedidos");
+    const tok2 = await loginAs(v.email);
+    assert.equal((await fetch(`${baseUrl}/api/users/${v.id}`, { method: "DELETE", headers: headersFor("super_admin") })).status, 200);
+    assert.equal((await fetch(`${baseUrl}/api/auth/me`, { headers: { Authorization: `Bearer ${tok2}` } })).status, 401, "desactivado: fuera");
+  });
+
+  it("el rol que manda es el actual de la base, no el del token", async () => {
+    const u = await mkUser("ventas_pedidos");
+    const tok = await loginAs(u.email);
+    await prisma.user.update({ where: { id: u.id }, data: { role: "auditor" } });
+    // El caché del middleware dura 30 s: el cambio por la API lo invalida al instante.
+    const viaApi = await fetch(`${baseUrl}/api/users/${u.id}`, { method: "PATCH", headers: headersFor("super_admin"), body: JSON.stringify({ name: "Rol cambiado" }) });
+    assert.equal(viaApi.status, 200);
+    const res = await fetch(`${baseUrl}/api/cotizaciones`, { headers: { Authorization: `Bearer ${tok}` } });
+    assert.equal(res.status, 403, "ya no es de Ventas");
+  });
+
+  it("login con límite de intentos por correo (429), sin revelar si el correo existe", async () => {
+    const email = `noexiste-${Date.now()}@empresa.com`;
+    const intento = () =>
+      fetch(`${baseUrl}/api/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email, password: "cualquiera1" }) });
+    for (let i = 0; i < 15; i++) assert.equal((await intento()).status, 401);
+    assert.equal((await intento()).status, 429);
+  });
+});

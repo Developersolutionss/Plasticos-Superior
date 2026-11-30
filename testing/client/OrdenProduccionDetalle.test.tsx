@@ -614,8 +614,13 @@ describe("OrdenProduccionDetalle · quién puede borrar un rollo ya confirmado",
     const { container } = renderOrden(5, GESTION);
     await screen.findByText("OP-00005");
 
+    const user = userEvent.setup();
     const borrar = within(mobileCard(container)).getByTitle("Borrar rollo");
-    await userEvent.setup().click(borrar);
+    // Borrar no se deshace: primero pregunta (antes borraba con un toque).
+    await user.click(borrar);
+    expect(api.deleteProductionRoll).not.toHaveBeenCalled();
+    expect(await screen.findByText(/No se puede deshacer/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Aceptar" }));
     await waitFor(() => expect(api.deleteProductionRoll).toHaveBeenCalledWith(5, 77));
   });
 

@@ -2,11 +2,45 @@ import { NextFunction, Request, Response } from "express";
 import jwt from "jsonwebtoken";
 import type { UserRole } from "../generated/prisma/client";
 import { auditContext } from "../services/auditContext";
+import { prisma } from "../prisma";
 
 export interface AuthPayload {
   userId: number;
   role: UserRole;
   name: string;
+  /** Versión de sesión del usuario al emitir el token (ver tokenVersion en el schema). */
+  tv?: number;
+}
+
+/**
+ * Estado actual de cada usuario (activo, rol, versión de sesión), con un
+ * caché corto para no consultar la base en cada pedido. Así un usuario
+ * desactivado, con el rol cambiado o con la clave reseteada pierde el acceso
+ * en segundos, no a las 12 h cuando vence su token (revisión 2026-11-30).
+ */
+const USER_CACHE_MS = 30_000;
+const userCache = new Map<number, { active: boolean; role: UserRole; name: string; tokenVersion: number; at: number }>();
+
+/** Olvida el estado guardado de un usuario (llamar al cambiarlo). */
+export function invalidateUserAuthCache(userId: number) {
+  userCache.delete(userId);
+}
+
+async function currentUser(userId: number) {
+  const hit = userCache.get(userId);
+  if (hit && Date.now() - hit.at < USER_CACHE_MS) return hit;
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { active: true, role: true, name: true, tokenVersion: true } });
+  if (!user) {
+    userCache.delete(userId);
+    return null;
+  }
+  const entry = { ...user, at: Date.now() };
+  userCache.set(userId, entry);
+  return entry;
+}
+
+export function verifySessionToken(token: string): AuthPayload {
+  return jwt.verify(token, process.env.JWT_SECRET as string, { algorithms: ["HS256"] }) as AuthPayload;
 }
 
 declare global {
@@ -17,14 +51,25 @@ declare global {
   }
 }
 
-export function requireAuth(req: Request, res: Response, next: NextFunction) {
+export async function requireAuth(req: Request, res: Response, next: NextFunction) {
   const header = req.headers.authorization;
   if (!header?.startsWith("Bearer ")) {
     return res.status(401).json({ error: "Token no provisto" });
   }
   const token = header.slice("Bearer ".length);
+  let payload: AuthPayload;
   try {
-    const payload = jwt.verify(token, process.env.JWT_SECRET as string) as AuthPayload;
+    payload = verifySessionToken(token);
+  } catch {
+    return res.status(401).json({ error: "Token inválido o expirado" });
+  }
+  const user = await currentUser(payload.userId);
+  if (!user || !user.active || (payload.tv ?? 0) !== user.tokenVersion) {
+    return res.status(401).json({ error: "Tu sesión ya no es válida: volvé a iniciar sesión" });
+  }
+  // Rol y nombre actuales (no los del token, que pueden tener hasta 12 h).
+  payload = { ...payload, role: user.role, name: user.name };
+  {
     req.user = payload;
     // La extensión de Prisma (auditExtension.ts) no tiene acceso a `req`,
     // así que quién/desde-dónde se propaga acá via AsyncLocalStorage para
@@ -33,8 +78,6 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
       { userId: payload.userId, ipAddress: req.ip, userAgent: req.headers["user-agent"] },
       next
     );
-  } catch {
-    return res.status(401).json({ error: "Token inválido o expirado" });
   }
 }
 
