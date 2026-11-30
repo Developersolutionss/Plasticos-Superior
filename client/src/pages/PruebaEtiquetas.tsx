@@ -213,9 +213,9 @@ export default function PruebaEtiquetas() {
             cargan otro rollo, se indica acá y el diseño se achica para que entre. */}
         <div className="flex flex-wrap items-center gap-3 text-sm text-slate-700 dark:text-slate-200">
           <span>Rollo de etiquetas cargado:</span>
-          <MmInput label="Ancho (mm)" value={settings.labelWidthMm} min={20} max={PRINTER_MAX_WIDTH_MM}
+          <MmInput key={`w${resets}`} label="Ancho (mm)" value={settings.labelWidthMm} min={20} max={PRINTER_MAX_WIDTH_MM}
             onChange={(mm) => update({ sizeMode: "unico", labelWidthMm: mm })} />
-          <MmInput label="Largo (mm)" value={settings.labelHeightMm} min={20} max={300}
+          <MmInput key={`h${resets}`} label="Largo (mm)" value={settings.labelHeightMm} min={20} max={300}
             onChange={(mm) => update({ sizeMode: "unico", labelHeightMm: mm })} />
         </div>
         <div className="flex flex-wrap gap-4 text-sm text-slate-700 dark:text-slate-200">

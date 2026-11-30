@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { FormEvent, KeyboardEvent, useMemo, useRef, useState } from "react";
+import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { PackagePlus, Plus, Printer, Trash2, X } from "lucide-react";
 import { api, type OpeningStockResult } from "../api/client";
@@ -38,6 +38,18 @@ export default function IngresoInventarioInicial({ defaultWarehouse, onClose }: 
   const [productId, setProductId] = useState("");
   const [clientId, setClientId] = useState("");
   const [warehouse, setWarehouse] = useState<RollWarehouse>(defaultWarehouse ?? "sellado");
+  // A qué OP van: "" = nueva; si ya hay una de inventario inicial del mismo
+  // producto y cliente sin derivar, se ofrece (y se elige sola) para no
+  // partir una misma orden en varias OPs.
+  const [targetOrder, setTargetOrder] = useState<string>("");
+  const { data: openOrders } = useQuery({
+    queryKey: ["openingStockOrders", productId, clientId],
+    queryFn: () => api.getOpeningStockOrders(Number(productId), clientId ? Number(clientId) : undefined),
+    enabled: !!productId,
+  });
+  useEffect(() => {
+    setTargetOrder(openOrders && openOrders.length > 0 ? String(openOrders[0].id) : "");
+  }, [openOrders]);
   const [rows, setRows] = useState<Row[]>([emptyRow()]);
   const [notes, setNotes] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -88,8 +100,10 @@ export default function IngresoInventarioInicial({ defaultWarehouse, onClose }: 
         warehouse,
         rolls: filled.map((r) => ({ weightKg: Number(r.weight), ticket: r.ticket.trim() || undefined })),
         notes: notes.trim() || undefined,
+        orderId: targetOrder ? Number(targetOrder) : undefined,
       });
       setResult(res);
+      queryClient.invalidateQueries({ queryKey: ["openingStockOrders"] });
       queryClient.invalidateQueries({ queryKey: ["warehouseInventory"] });
       queryClient.invalidateQueries({ queryKey: ["extrusionRolls"] });
     } catch (err) {
@@ -105,7 +119,7 @@ export default function IngresoInventarioInicial({ defaultWarehouse, onClose }: 
     printRollLabels(
       result.rolls.map((r, i) => ({
         station: "extrusion" as const,
-        rollNumber: i + 1,
+        rollNumber: r.rollNumber ?? i + 1,
         calibre: product?.calibre ?? null,
         densidad: product?.densidad ?? null,
         code: r.code,
@@ -148,7 +162,7 @@ export default function IngresoInventarioInicial({ defaultWarehouse, onClose }: 
         <div className="space-y-3">
           <p role="status" className="text-sm rounded px-3 py-2 text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950">
             Listo: {result.rolls.length} {result.rolls.length === 1 ? "rollo" : "rollos"} ({result.totalKg} kg) de {result.productName} quedaron en{" "}
-            {warehousePhrase(result.warehouse)} como <strong>{result.order.orderNumber}</strong>.
+            {warehousePhrase(result.warehouse)} {result.appended ? "y se sumaron a" : "como"} <strong>{result.order.orderNumber}</strong>.
           </p>
           <ul className="text-sm divide-y divide-slate-100 dark:divide-slate-700 border border-slate-200 dark:border-slate-700 rounded">
             {result.rolls.map((r) => (
@@ -225,6 +239,24 @@ export default function IngresoInventarioInicial({ defaultWarehouse, onClose }: 
               </select>
             </label>
           </div>
+
+          {productId && openOrders && openOrders.length > 0 && (
+            <fieldset className="rounded border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950 p-3 text-sm space-y-1.5">
+              <legend className="px-1 text-slate-700 dark:text-slate-200">¿Son de una orden que ya cargaste?</legend>
+              {openOrders.map((o) => (
+                <label key={o.id} className="flex items-center gap-2 text-slate-700 dark:text-slate-200">
+                  <input type="radio" name="targetOrder" checked={targetOrder === String(o.id)} onChange={() => setTargetOrder(String(o.id))} />
+                  <span>
+                    Sumar a <strong>{o.orderNumber}</strong> ({o.rollCount} {o.rollCount === 1 ? "rollo" : "rollos"} · {o.totalKg} kg)
+                  </span>
+                </label>
+              ))}
+              <label className="flex items-center gap-2 text-slate-700 dark:text-slate-200">
+                <input type="radio" name="targetOrder" checked={targetOrder === ""} onChange={() => setTargetOrder("")} />
+                <span>Es otra orden: crear una OP nueva</span>
+              </label>
+            </fieldset>
+          )}
 
           <div className="space-y-2">
             <p className="text-sm text-slate-600 dark:text-slate-300">Rollos (uno por tiquete)</p>

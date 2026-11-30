@@ -493,6 +493,39 @@ productionOrdersRouter.get("/suggestions", requireProduccionGestion, async (req,
 /** QR de muestra para la prueba de impresión de etiquetas (Configuración →
  * Prueba de etiquetas): no corresponde a ningún rollo, solo sirve para ver
  * que la impresora lo saca nítido y que el lector lo lee. */
+/**
+ * OPs de inventario inicial a las que todavía se les pueden sumar rollos
+ * (mismo producto y cliente, sin derivar): el formulario de ingreso las
+ * ofrece para no partir una misma orden en varias OPs.
+ */
+productionOrdersRouter.get("/opening-stock-orders", requireProduccionGestion, async (req, res) => {
+  const productId = Number(req.query.productId);
+  if (!Number.isInteger(productId) || productId <= 0) return res.status(400).json({ error: "productId inválido" });
+  const clientId = req.query.clientId ? Number(req.query.clientId) : null;
+  if (clientId !== null && (!Number.isInteger(clientId) || clientId <= 0)) return res.status(400).json({ error: "clientId inválido" });
+  const orders = await prisma.productionOrder.findMany({
+    where: {
+      openingStock: true,
+      productId,
+      clientId,
+      status: { not: "cancelada" },
+      derivedOrders: { none: { status: { not: "cancelada" } } },
+    },
+    orderBy: { id: "desc" },
+    take: 20,
+    select: { id: true, orderNumber: true, createdAt: true, rolls: { select: { weightKg: true } } },
+  });
+  res.json(
+    orders.map((o) => ({
+      id: o.id,
+      orderNumber: o.orderNumber,
+      createdAt: o.createdAt,
+      rollCount: o.rolls.length,
+      totalKg: Math.round(o.rolls.reduce((acc, r) => acc + Number(r.weightKg), 0) * 100) / 100,
+    }))
+  );
+});
+
 productionOrdersRouter.get("/label-sample-qr", async (_req, res) => {
   res.json({ qrDataUrl: await QRCode.toDataURL("PRUEBA-IMPRESION-SAT-TT460") });
 });
@@ -803,7 +836,15 @@ const openingStockSchema = z.object({
     .min(1, "Agregá al menos un rollo")
     .max(200, "Máximo 200 rollos por ingreso"),
   notes: z.string().trim().max(500).optional(),
+  /** Sumar los rollos a una OP de inventario inicial ya cargada (mismo
+   * producto y cliente, todavía sin derivar) en vez de crear otra: los
+   * rollos de una misma orden se cargan de a poco (pedido del cliente
+   * 2026-11-29: "estos dos rollos son de una misma orden y a cada uno le
+   * arrojó una orden diferente"). */
+  orderId: z.number().int().optional(),
 });
+
+class OpeningOrderChangedError extends Error {}
 
 /**
  * Ingreso de inventario inicial (pedido del cliente 2026-11-20: "tengo en
@@ -829,6 +870,18 @@ productionOrdersRouter.post("/opening-stock", requireProduccionGestion, async (r
   if (data.clientId) {
     const client = await prisma.client.findUnique({ where: { id: data.clientId } });
     if (!client) return res.status(404).json({ error: "Cliente no encontrado" });
+  }
+  if (data.orderId) {
+    const target = await prisma.productionOrder.findUnique({
+      where: { id: data.orderId },
+      select: { openingStock: true, productId: true, clientId: true, orderNumber: true, derivedOrders: { where: { status: { not: "cancelada" } }, select: { id: true } } },
+    });
+    if (!target || !target.openingStock) return res.status(404).json({ error: "OP de inventario inicial no encontrada" });
+    if (target.productId !== product.id) return res.status(400).json({ error: `${target.orderNumber} es de otro producto` });
+    if ((target.clientId ?? null) !== (data.clientId ?? null)) return res.status(400).json({ error: `${target.orderNumber} es para otro cliente` });
+    if (target.derivedOrders.length) {
+      return res.status(400).json({ error: `${target.orderNumber} ya se derivó a otra estación: ingresá estos rollos en una OP nueva` });
+    }
   }
   const tickets = data.rolls.map((r) => r.ticket ?? "").filter((t) => t !== "");
   const repeated = tickets.find((t, i) => tickets.findIndex((o) => o.toUpperCase() === t.toUpperCase()) !== i);
@@ -860,10 +913,20 @@ productionOrdersRouter.post("/opening-stock", requireProduccionGestion, async (r
   const specs = normalizeSpecOptions("extrusion", baseSpecs).specs;
   const measure = product.measure ? `${product.measure}${product.measureUnit ? ` ${product.measureUnit}` : ""}` : undefined;
 
-  const result = await withSequentialNumberRetry(() =>
+  let result;
+  try {
+  result = await withSequentialNumberRetry(() =>
     prisma.$transaction(async (tx) => {
+      let order;
+      if (data.orderId) {
+        // Misma fila que bloquea POST /:id/derive: si justo la derivan, se rechaza.
+        await tx.$queryRaw`SELECT id FROM production_orders WHERE id = ${data.orderId} FOR UPDATE`;
+        const derived = await tx.productionOrder.count({ where: { parentOrderId: data.orderId, status: { not: "cancelada" } } });
+        if (derived > 0) throw new OpeningOrderChangedError();
+        order = await tx.productionOrder.update({ where: { id: data.orderId }, data: { quantityPlanned: { increment: totalKg } } });
+      } else {
       const orderNumber = await nextOrderNumber(tx);
-      const order = await tx.productionOrder.create({
+      order = await tx.productionOrder.create({
         data: {
           orderNumber,
           station: "extrusion",
@@ -879,6 +942,7 @@ productionOrdersRouter.post("/opening-stock", requireProduccionGestion, async (r
           createdById: req.user!.userId,
         },
       });
+      }
 
       let stationSequence = await nextStationSequence(tx, "extrusion");
       const now = new Date();
@@ -931,12 +995,25 @@ productionOrdersRouter.post("/opening-stock", requireProduccionGestion, async (r
       return { order, created };
     }, { timeout: 30_000 })
   );
+  } catch (err) {
+    if (err instanceof OpeningOrderChangedError) {
+      return res.status(400).json({ error: "Esa OP se acaba de derivar a otra estación: ingresá estos rollos en una OP nueva" });
+    }
+    throw err;
+  }
 
+  // Nº de cada rollo dentro de su OP (sigue la cuenta si se sumaron a una OP existente).
+  const before = await prisma.productionRoll.count({ where: { productionOrderId: result.order.id, id: { lt: result.created[0].id } } });
   const rolls = await Promise.all(
-    result.created.map(async (r) => ({ ...r, qrDataUrl: await QRCode.toDataURL(`${r.code}-${r.possessionToken}`) }))
+    result.created.map(async (r, i) => ({
+      ...r,
+      rollNumber: before + i + 1,
+      qrDataUrl: await QRCode.toDataURL(`${r.code}-${r.possessionToken}`),
+    }))
   );
   res.status(201).json({
     order: { id: result.order.id, orderNumber: result.order.orderNumber },
+    appended: !!data.orderId,
     productName: product.name,
     warehouse: data.warehouse,
     totalKg,

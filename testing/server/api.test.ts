@@ -1731,6 +1731,48 @@ describe("órdenes de producción · una OP por proceso (derivación, rollos, ca
     }
   });
 
+  it("inventario inicial: los rollos de una misma orden se suman a la OP ya cargada (no se parte en varias OPs)", async () => {
+    const ingresar = (body: object) =>
+      fetch(`${baseUrl}/api/production-orders/opening-stock`, { method: "POST", headers: headersFor("produccion"), body: JSON.stringify(body) });
+    const client = await prisma.client.findFirstOrThrow();
+    const ids: number[] = [];
+    try {
+      const first = (await (await ingresar({ productId, clientId: client.id, warehouse: "impresion", rolls: [{ weightKg: 21.9, ticket: `A${Date.now()}` }] })).json()) as any;
+      ids.push(first.order.id);
+      assert.equal(first.appended, false);
+      assert.equal(first.rolls[0].rollNumber, 1);
+
+      // El formulario la ofrece: mismo producto y cliente, sin derivar.
+      const cands = (await (await fetch(`${baseUrl}/api/production-orders/opening-stock-orders?productId=${productId}&clientId=${client.id}`, { headers: headersFor("produccion") })).json()) as any[];
+      assert.ok(cands.some((c) => c.id === first.order.id && c.rollCount === 1 && c.totalKg === 21.9));
+      const otherClient = (await (await fetch(`${baseUrl}/api/production-orders/opening-stock-orders?productId=${productId}`, { headers: headersFor("produccion") })).json()) as any[];
+      assert.equal(otherClient.some((c) => c.id === first.order.id), false, "sin cliente no aparece la de TECSOPACK");
+
+      const second = await ingresar({ productId, clientId: client.id, warehouse: "impresion", rolls: [{ weightKg: 29.4, ticket: `B${Date.now()}` }], orderId: first.order.id });
+      assert.equal(second.status, 201);
+      const sb = (await second.json()) as any;
+      assert.equal(sb.order.orderNumber, first.order.orderNumber);
+      assert.equal(sb.appended, true);
+      assert.equal(sb.rolls[0].rollNumber, 2, "sigue la cuenta de rollos de la OP");
+      const order = await prisma.productionOrder.findUniqueOrThrow({ where: { id: first.order.id }, include: { rolls: true } });
+      assert.equal(order.rolls.length, 2);
+      assert.equal(Number(order.quantityPlanned), 51.3);
+
+      assert.equal((await ingresar({ productId, warehouse: "impresion", rolls: [{ weightKg: 5 }], orderId: first.order.id })).status, 400, "otro cliente");
+      const derived = await fetch(`${baseUrl}/api/production-orders/${first.order.id}/derive`, { method: "POST", headers: headersFor("produccion"), body: JSON.stringify({ station: "impresion" }) });
+      assert.equal(derived.status, 201);
+      ids.unshift(((await derived.json()) as { id: number }).id);
+      const late = await ingresar({ productId, clientId: client.id, warehouse: "impresion", rolls: [{ weightKg: 5 }], orderId: first.order.id });
+      assert.equal(late.status, 400, "ya derivada: va en una OP nueva");
+      assert.match(((await late.json()) as { error: string }).error, /ya se deriv/);
+    } finally {
+      for (const id of ids) {
+        await prisma.productionRoll.deleteMany({ where: { productionOrderId: id } }).catch(() => {});
+        await prisma.productionOrder.delete({ where: { id } }).catch(() => {});
+      }
+    }
+  });
+
   it("QR de muestra para la prueba de impresión: lo pide cualquier operario (va antes de /:id)", async () => {
     const res = await fetch(`${baseUrl}/api/production-orders/label-sample-qr`, { headers: headersFor("operario_sellado") });
     assert.equal(res.status, 200);

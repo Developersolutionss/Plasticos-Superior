@@ -11,7 +11,7 @@ vi.mock("../../client/src/api/client", async () => {
   const actual = await vi.importActual<typeof import("../../client/src/api/client")>("../../client/src/api/client");
   return {
     ApiError: actual.ApiError,
-    api: { getWarehouseInventory: vi.fn(), countRoll: vi.fn(), getProducts: vi.fn(), getClients: vi.fn(), createOpeningStock: vi.fn(), getPrinters: vi.fn(), printRollLabelsOn: vi.fn(), getPrintJobs: vi.fn() },
+    api: { getWarehouseInventory: vi.fn(), countRoll: vi.fn(), getProducts: vi.fn(), getClients: vi.fn(), createOpeningStock: vi.fn(), getOpeningStockOrders: vi.fn(), getPrinters: vi.fn(), printRollLabelsOn: vi.fn(), getPrintJobs: vi.fn() },
   };
 });
 
@@ -117,6 +117,7 @@ describe("InventarioBodegas", () => {
     ] as any);
     vi.mocked(api.getClients).mockResolvedValue([{ id: 4, name: "KLISTO" }] as any);
     vi.mocked(api.getPrinters).mockResolvedValue([]);
+    vi.mocked(api.getOpeningStockOrders).mockResolvedValue([]);
   });
 
   it("muestra cada bodega con su total, los rollos parados y lo que está en camino", async () => {
@@ -321,5 +322,45 @@ describe("InventarioBodegas", () => {
     expect(html).toContain("<small>CALIBRE:</small><b>07</b>");
     expect(html).toContain("<small>ROLLO Nº:</small><b>2</b>");
     open.mockRestore();
+  });
+  it("ingreso de inventario inicial: si ya hay una OP de esa orden (mismo producto y cliente), los rollos se suman ahí", async () => {
+    vi.mocked(api.getOpeningStockOrders).mockResolvedValue([{ id: 21, orderNumber: "OP-00003", createdAt: "2026-11-29", rollCount: 1, totalKg: 21.9 }]);
+    vi.mocked(api.createOpeningStock).mockResolvedValue({
+      order: { id: 21, orderNumber: "OP-00003" },
+      appended: true,
+      productName: "Tubular",
+      warehouse: "impresion",
+      totalKg: 29.4,
+      rolls: [{ id: 2, code: "EXT-4", ticket: "46670", weightKg: 29.4, possessionToken: "B", qrDataUrl: "data:image/png;base64,BBB", rollNumber: 2 }],
+    });
+    renderPage("gerente_produccion");
+    await screen.findByText("Bodega de Sellado");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: /Ingresar rollos que ya están en bodega/ }));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Producto" }), "7");
+    // Ya elegida: sumar a la OP que existe.
+    expect(await screen.findByRole("radio", { name: /Sumar a OP-00003 \(1 rollo · 21.9 kg\)/ })).toBeChecked();
+    await user.type(screen.getByRole("spinbutton", { name: "Peso del rollo 1 (kg)" }), "29.4");
+    await user.type(screen.getByRole("textbox", { name: "Tiquete del rollo 1" }), "46670");
+    await user.click(screen.getByRole("button", { name: "Ingresar 1 rollo" }));
+    expect(api.createOpeningStock).toHaveBeenCalledWith(expect.objectContaining({ orderId: 21, rolls: [{ weightKg: 29.4, ticket: "46670" }] }));
+    expect(await screen.findByText(/se sumaron a/)).toHaveTextContent("y se sumaron a OP-00003");
+  });
+
+  it("ingreso de inventario inicial: se puede elegir crear una OP nueva aunque haya una abierta", async () => {
+    vi.mocked(api.getOpeningStockOrders).mockResolvedValue([{ id: 21, orderNumber: "OP-00003", createdAt: "2026-11-29", rollCount: 1, totalKg: 21.9 }]);
+    vi.mocked(api.createOpeningStock).mockResolvedValue({
+      order: { id: 30, orderNumber: "OP-00010" }, appended: false, productName: "Tubular", warehouse: "sellado", totalKg: 10,
+      rolls: [{ id: 3, code: "EXT-9", ticket: null, weightKg: 10, possessionToken: "C", qrDataUrl: "data:image/png;base64,CCC", rollNumber: 1 }],
+    });
+    renderPage("gerente_produccion");
+    await screen.findByText("Bodega de Sellado");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: /Ingresar rollos que ya están en bodega/ }));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Producto" }), "7");
+    await user.click(await screen.findByRole("radio", { name: /crear una OP nueva/ }));
+    await user.type(screen.getByRole("spinbutton", { name: "Peso del rollo 1 (kg)" }), "10");
+    await user.click(screen.getByRole("button", { name: "Ingresar 1 rollo" }));
+    expect(api.createOpeningStock).toHaveBeenCalledWith(expect.objectContaining({ orderId: undefined }));
   });
 });

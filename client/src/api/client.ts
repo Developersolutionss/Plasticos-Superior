@@ -204,10 +204,12 @@ export interface PrintJob {
 
 export interface OpeningStockResult {
   order: { id: number; orderNumber: string };
+  /** Los rollos se sumaron a una OP que ya existía. */
+  appended?: boolean;
   productName: string;
   warehouse: string;
   totalKg: number;
-  rolls: { id: number; code: string; ticket: string | null; weightKg: number; possessionToken: string; qrDataUrl: string }[];
+  rolls: { id: number; code: string; ticket: string | null; weightKg: number; possessionToken: string; qrDataUrl: string; rollNumber?: number }[];
 }
 
 export interface WarehouseInventory {
@@ -685,7 +687,14 @@ export const api = {
     warehouse: string;
     rolls: { weightKg: number; ticket?: string }[];
     notes?: string;
+    /** Sumar a esta OP de inventario inicial en vez de crear otra. */
+    orderId?: number;
   }) => request<OpeningStockResult>("/production-orders/opening-stock", { method: "POST", body: JSON.stringify(data) }),
+  /** OPs de inventario inicial del producto/cliente a las que todavía se les pueden sumar rollos. */
+  getOpeningStockOrders: (productId: number, clientId?: number) =>
+    request<{ id: number; orderNumber: string; createdAt: string; rollCount: number; totalKg: number }[]>(
+      `/production-orders/opening-stock-orders?productId=${productId}${clientId ? `&clientId=${clientId}` : ""}`
+    ),
   /** Ajuste por conteo físico (solo Gestión): el saldo pasa a ser `countedKg`. */
   countRoll: (rollId: number, data: { countedKg: number; notes: string }) =>
     request<{ rollId: number; code: string; previousKg: number; newKg: number; deltaKg: number }>(`/roll-transfers/rolls/${rollId}/count`, {
