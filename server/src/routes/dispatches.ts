@@ -45,7 +45,8 @@ dispatchesRouter.get("/", async (req, res) => {
     },
     ...(limit !== undefined ? { take: Math.min(limit, 2000) } : {}),
     include: {
-      client: true,
+      // Sin el límite de crédito (Almacén no lo necesita ni debe verlo).
+      client: { select: { id: true, name: true, avatarUrl: true, contactInfo: true, active: true } },
       items: { include: { product: true, rolls: { include: { roll: { select: { station: true, stationSequence: true } } } } } },
       createdBy: { select: { name: true } },
       // Si lo generó Calidad al aprobar una OP con cliente, es una reserva:

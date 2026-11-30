@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { prisma } from "../prisma";
+import { facturaBalance } from "../services/facturaBalance";
 import { requireAuth, requireRole, ROLES } from "../middleware/auth";
 import { getLowStockAlerts } from "../services/stockService";
 import { localDayBoundary } from "../services/dateRange";
@@ -172,10 +173,9 @@ dashboardRouter.get("/resumen", async (req, res) => {
   let facturasVencidasCount = 0;
 
   for (const f of todasLasFacturas) {
-    const total = f.items.reduce((sum, it) => sum + Number(it.quantity) * Number(it.unitPrice), 0);
-    const paid = f.payments.reduce((sum, p) => sum + Number(p.amount), 0);
-    const saldo = total - paid;
-    if (saldo > 0) {
+    // Mismo cálculo (en centavos) que la ficha del cliente y el Excel.
+    const { saldo, pendiente } = facturaBalance(f);
+    if (pendiente) {
       carteraPendiente += saldo;
       facturasConSaldo += 1;
       if (f.dueDate && f.dueDate < ahora) {

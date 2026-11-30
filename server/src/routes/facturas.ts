@@ -5,6 +5,7 @@ import { requireAuth, requireRole, ROLES } from "../middleware/auth";
 import { withSequentialNumberRetry } from "../services/sequentialNumber";
 import type { TxClient } from "../services/stockService";
 import { buildDocumentPdf, formatCOP, pdfToBuffer } from "../services/pdfDocument";
+import { facturaBalance, facturaStatusFor } from "../services/facturaBalance";
 
 export const facturasRouter = Router();
 facturasRouter.use(requireAuth);
@@ -20,10 +21,7 @@ async function recalculateStatus(tx: TxClient, facturaId: number) {
   });
   if (factura.status === "anulada") return factura;
 
-  const total = factura.items.reduce((sum, it) => sum + Number(it.quantity) * Number(it.unitPrice), 0);
-  const paid = factura.payments.reduce((sum, p) => sum + Number(p.amount), 0);
-
-  const status = paid <= 0 ? "emitida" : paid < total ? "pagada_parcial" : "pagada";
+  const status = facturaStatusFor(factura);
   if (status !== factura.status) {
     await tx.factura.update({ where: { id: facturaId }, data: { status } });
   }
@@ -52,10 +50,8 @@ facturasRouter.get("/:id/pdf", async (req, res) => {
   });
   if (!factura) return res.status(404).json({ error: "Factura no encontrada" });
 
-  const total = factura.items.reduce((sum, it) => sum + Number(it.quantity) * Number(it.unitPrice), 0);
-  const pagado = factura.payments.reduce((sum, p) => sum + Number(p.amount), 0);
-  const saldo = total - pagado;
-  const vencida = factura.dueDate != null && factura.dueDate < new Date() && saldo > 0;
+  const { total, paid: pagado, saldo, pendiente } = facturaBalance(factura);
+  const vencida = factura.dueDate != null && factura.dueDate < new Date() && pendiente;
 
   const doc = buildDocumentPdf({
     kind: "Factura",
@@ -161,9 +157,20 @@ facturasRouter.post("/desde-pedido/:pedidoId", requireVentas, async (req, res) =
   if (!latestVersion || latestVersion.items.length === 0) {
     return res.status(400).json({ error: "El pedido no tiene ítems para facturar" });
   }
+  // Solo pedidos ya aprobados (no borrador, pendiente ni cancelado).
+  if (!["aprobado", "en_produccion", "despachado"].includes(pedido.status)) {
+    return res.status(400).json({ error: "Solo se factura un pedido aprobado, en producción o despachado" });
+  }
 
-  const factura = await withSequentialNumberRetry(() =>
+  let factura;
+  try {
+  factura = await withSequentialNumberRetry(() =>
     prisma.$transaction(async (tx) => {
+      // Una sola factura vigente por pedido: con el pedido bloqueado, un
+      // doble clic o dos personas a la vez no la duplican (revisión 2026-11-30).
+      await tx.$queryRaw`SELECT id FROM pedidos WHERE id = ${pedido.id} FOR UPDATE`;
+      const existing = await tx.factura.findFirst({ where: { pedidoId: pedido.id, status: { not: "anulada" } }, select: { invoiceNumber: true } });
+      if (existing) throw new AlreadyInvoicedError(existing.invoiceNumber);
       const count = await tx.factura.count();
       const invoiceNumber = `FAC-${String(count + 1).padStart(5, "0")}`;
 
@@ -187,14 +194,31 @@ facturasRouter.post("/desde-pedido/:pedidoId", requireVentas, async (req, res) =
       });
     })
   );
+  } catch (err) {
+    if (err instanceof AlreadyInvoicedError) {
+      return res.status(400).json({ error: `Este pedido ya tiene la factura ${err.invoiceNumber}` });
+    }
+    throw err;
+  }
 
   res.status(201).json(factura);
 });
 
+class AlreadyInvoicedError extends Error {
+  constructor(public invoiceNumber: string) {
+    super(invoiceNumber);
+  }
+}
+
 facturasRouter.patch("/:id/anular", requireVentas, async (req, res) => {
   const id = Number(req.params.id);
-  const factura = await prisma.factura.findUnique({ where: { id } });
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: "ID de factura inválido" });
+  const factura = await prisma.factura.findUnique({ where: { id }, include: { _count: { select: { payments: true } } } });
   if (!factura) return res.status(404).json({ error: "Factura no encontrada" });
+  // Con pagos no se anula: quedarían abonos colgando de una factura anulada.
+  if (factura._count.payments > 0) {
+    return res.status(400).json({ error: "La factura tiene pagos registrados: anulá primero los pagos" });
+  }
 
   const updated = await prisma.factura.update({ where: { id }, data: { status: "anulada" } });
   res.json(updated);
@@ -221,11 +245,24 @@ facturasRouter.post("/:id/payments", requireVentas, async (req, res) => {
   const parsed = createPaymentSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
+  if (!Number.isInteger(facturaId) || facturaId <= 0) return res.status(400).json({ error: "ID de factura inválido" });
+  if (parsed.data.paidAt && Number.isNaN(new Date(parsed.data.paidAt).getTime())) {
+    return res.status(400).json({ error: "Fecha de pago inválida" });
+  }
   const factura = await prisma.factura.findUnique({ where: { id: facturaId } });
   if (!factura) return res.status(404).json({ error: "Factura no encontrada" });
   if (factura.status === "anulada") return res.status(400).json({ error: "La factura está anulada" });
 
-  const payment = await prisma.$transaction(async (tx) => {
+  let payment;
+  try {
+  payment = await prisma.$transaction(async (tx) => {
+    // El abono no puede pasarse del saldo (un cero de más dejaba saldo
+    // negativo sin forma de corregirlo). Factura bloqueada: dos abonos a la
+    // vez no se pasan juntos.
+    await tx.$queryRaw`SELECT id FROM facturas WHERE id = ${facturaId} FOR UPDATE`;
+    const current = await tx.factura.findUniqueOrThrow({ where: { id: facturaId }, include: { items: true, payments: true } });
+    const { saldo } = facturaBalance(current);
+    if (Math.round(parsed.data.amount * 100) > Math.round(saldo * 100)) throw new OverpaymentError(saldo);
     const created = await tx.payment.create({
       data: {
         facturaId,
@@ -239,6 +276,47 @@ facturasRouter.post("/:id/payments", requireVentas, async (req, res) => {
     await recalculateStatus(tx, facturaId);
     return created;
   });
+  } catch (err) {
+    if (err instanceof OverpaymentError) {
+      return res.status(400).json({ error: `El abono es mayor que el saldo pendiente (${formatCOP(err.saldo)})` });
+    }
+    throw err;
+  }
 
   res.status(201).json(payment);
+});
+
+class OverpaymentError extends Error {
+  constructor(public saldo: number) {
+    super("overpayment");
+  }
+}
+
+const voidPaymentSchema = z.object({ reason: z.string().trim().min(3, "Escribí el motivo").max(300) });
+
+/**
+ * Anular un abono registrado por error (antes no había forma). Queda en la
+ * Bitácora de auditoría con el pago completo y el motivo; la factura
+ * recalcula su estado.
+ */
+facturasRouter.delete("/:id/payments/:paymentId", requireVentas, async (req, res) => {
+  const facturaId = Number(req.params.id);
+  const paymentId = Number(req.params.paymentId);
+  if (!Number.isInteger(facturaId) || !Number.isInteger(paymentId)) return res.status(400).json({ error: "ID inválido" });
+  const parsed = voidPaymentSchema.safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+  const payment = await prisma.payment.findFirst({ where: { id: paymentId, facturaId } });
+  if (!payment) return res.status(404).json({ error: "Pago no encontrado" });
+
+  await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM facturas WHERE id = ${facturaId} FOR UPDATE`;
+    // Primero se anota el motivo (queda en la auditoría como cambio) y luego se borra.
+    await tx.payment.update({
+      where: { id: paymentId },
+      data: { notes: `${payment.notes ? `${payment.notes} · ` : ""}ANULADO por ${req.user!.name}: ${parsed.data.reason}` },
+    });
+    await tx.payment.delete({ where: { id: paymentId } });
+    await recalculateStatus(tx, facturaId);
+  });
+  res.status(204).end();
 });

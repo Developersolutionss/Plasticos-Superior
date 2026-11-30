@@ -181,7 +181,7 @@ productionOrdersRouter.get("/pending-planning", requireProduccionGestion, async 
   const pedidos = await prisma.pedido.findMany({
     where: { status: { in: ["aprobado", "en_produccion"] } },
     include: {
-      client: true,
+      client: { select: { id: true, name: true, avatarUrl: true } },
       versions: {
         include: { items: { include: { product: true, productionOrder: true } } },
       },
@@ -1291,13 +1291,26 @@ productionOrdersRouter.post("/:id/derive", requireProduccionGestion, async (req,
     await tx.$queryRaw`SELECT id FROM production_orders WHERE id = ${parent.id} FOR UPDATE`;
     const checkNow = await tx.qualityCheck.findUnique({ where: { productionOrderId: parent.id }, select: { result: true } });
     if (checkNow?.result === "aprobado") throw new StatusRaceError();
+    // Doble toque en "Derivar" o dos pestañas: con el padre bloqueado se
+    // vuelve a mirar si ya hay una hija en esa estación y cuánto queda por
+    // asignar (antes se creaban dos hijas con el 100% cada una).
+    const dup = await tx.productionOrder.findFirst({ where: { parentOrderId: parent.id, station: parsed.data.station }, select: { id: true } });
+    if (dup) throw new DeriveConflictError(`Esta OP ya fue derivada a ${STATION_LABELS[parsed.data.station]} (OP #${dup.id})`);
+    const freshParent = await tx.productionOrder.findUniqueOrThrow({ where: { id: parent.id }, include: { rolls: { select: { weightKg: true, details: true } } } });
+    const allocNow = await siblingAllocation(tx, freshParent);
+    if (parsed.data.quantityPlanned == null && allocNow.availableKg <= 0.005) {
+      throw new DeriveConflictError(`Ya se asignaron los ${allocNow.baseKg} kg del padre entre sus derivadas (${allocNow.detail})`);
+    }
+    if (parsed.data.quantityPlanned != null && parsed.data.quantityPlanned > allocNow.availableKg + 0.005) {
+      throw new DeriveConflictError(`La meta se pasa de lo disponible: quedan ${allocNow.availableKg} kg del padre`);
+    }
     const child = await tx.productionOrder.create({
       data: {
         orderNumber: parent.orderNumber,
         station: parsed.data.station,
         productId: parent.productId,
         clientId: parent.clientId,
-        quantityPlanned: parsed.data.quantityPlanned ?? defaultQuantityPlanned,
+        quantityPlanned: parsed.data.quantityPlanned ?? allocNow.availableKg,
         measure: parsed.data.measure ?? parent.measure,
         specs: Object.keys(specs).length ? (specs as Prisma.InputJsonValue) : undefined,
         notes: parsed.data.notes ?? parent.notes,
@@ -1316,6 +1329,7 @@ productionOrdersRouter.post("/:id/derive", requireProduccionGestion, async (req,
     return child;
   });
   } catch (err) {
+    if (err instanceof DeriveConflictError) return res.status(400).json({ error: err.message });
     if (err instanceof StatusRaceError) {
       return res.status(400).json({
         error: "Esta OP se acaba de aprobar en Calidad y su producto entró al inventario como producto final — para derivarla primero hay que reabrirla",
@@ -1523,7 +1537,7 @@ productionOrdersRouter.patch("/:id", requireProduccionGestion, async (req, res) 
   // realmente consumido al cerrar.
   if (parsed.data.quantityPlanned != null) {
     const yaCargado = order.rolls.reduce((acc, r) => acc + rollProducedKg(order.station as OpStation, r) + Number(r.wasteKg), 0);
-    if (parsed.data.quantityPlanned < yaCargado) {
+    if (Math.round(parsed.data.quantityPlanned * 100) < Math.round(yaCargado * 100)) {
       return res.status(400).json({
         error: `La meta no puede ser menor a lo ya cargado (${Math.round(yaCargado * 100) / 100} kg entre peso y desperdicio)`,
       });
@@ -1848,6 +1862,10 @@ const REOPENABLE_STATUSES: ProductionOrderStatus[] = ["finalizada", "pendiente_c
  *    pudo haber cambiado desde entonces).
  */
 class StatusRaceError extends Error {}
+/** Derivar chocó con otra derivación hecha al mismo tiempo (el mensaje va al usuario). */
+class DeriveConflictError extends Error {}
+/** La meta se completó mientras se cargaba este rollo (el mensaje va al usuario). */
+class MetaExceededError extends Error {}
 class BultoLabelUnavailableError extends Error {}
 class RollAlreadyConsumedError extends Error {}
 /** El rollo madre escaneado no está en la bodega de esta estación (ver services/rollLocation.ts). */
@@ -1973,15 +1991,17 @@ productionOrdersRouter.post("/:id/reopen", requireProduccionGestion, async (req,
           // Al volver a cerrarla se decide de nuevo si es final o intermedia.
           isFinalStage: null,
           notes: order.notes
-            ? `${order.notes}\n[Reabierta el ${new Date().toLocaleString("es-CO")} por ${req.user!.name}]`
-            : `[Reabierta el ${new Date().toLocaleString("es-CO")} por ${req.user!.name}]`,
+            ? `${order.notes}\n[Reabierta el ${new Date().toLocaleString("es-CO", { timeZone: "America/Bogota" })} por ${req.user!.name}]`
+            : `[Reabierta el ${new Date().toLocaleString("es-CO", { timeZone: "America/Bogota" })} por ${req.user!.name}]`,
         },
       });
       if (claimed.count === 0) throw new StatusRaceError();
 
       if (order.qualityCheck) {
         if (order.qualityCheck.result === "aprobado") {
-          reversedProductKg = order.rolls.reduce((acc, r) => acc + rollProducedKg(order.station, r), 0);
+          // Redondeado a centésimas: sin esto 66.30000000000001 > 66.30 en stock y
+          // salía "stock insuficiente" sin razón al reabrir.
+          reversedProductKg = Math.round(order.rolls.reduce((acc, r) => acc + rollProducedKg(order.station, r), 0) * 100) / 100;
           if (reversedProductKg > 0) {
             // Se referencia la OP (order.id), no el qualityCheck -- ese
             // registro se borra dos líneas más abajo, así que apuntar a su
@@ -2211,7 +2231,9 @@ productionOrdersRouter.post("/:id/rolls", requireOperarios, async (req, res) => 
   // solo golpe (ej. OP de 40kg con 33kg cargados, entra un rollo de 44kg y
   // queda en 82kg). Se rechaza si ESTE rollo, sumado a lo que ya hay, se
   // pasaría de lo planificado — no solo si ya estaba completa de antes.
-  if (planned > 0 && existingTotal + thisRollKg + parsed.data.wasteKg > planned) {
+  // En centésimas: con decimales, el último rollo que completaba la meta
+  // exacta a veces se rechazaba por una diferencia de 0,0000001.
+  if (planned > 0 && Math.round((existingTotal + thisRollKg + parsed.data.wasteKg) * 100) > Math.round(planned * 100)) {
     const remaining = Math.round((planned - existingTotal) * 100) / 100;
     return res.status(400).json({
       error:
@@ -2235,6 +2257,25 @@ productionOrdersRouter.post("/:id/rolls", requireOperarios, async (req, res) => 
       // cliente con la PWA en caché vieja (ver arriba, antes del chequeo de
       // meta).
       let details = sanitizedDetails;
+      // Dos celulares cargando a la vez en la misma OP (o uno cargando y otro
+      // cerrándola): con la OP bloqueada se vuelve a mirar el estado y lo ya
+      // cargado, para no pasarse de la meta ni colar un rollo en una OP cerrada.
+      await tx.$queryRaw`SELECT id FROM production_orders WHERE id = ${productionOrderId} FOR UPDATE`;
+      const fresh = await tx.productionOrder.findUniqueOrThrow({
+        where: { id: productionOrderId },
+        select: { status: true, quantityPlanned: true, rolls: { select: { weightKg: true, wasteKg: true, details: true } } },
+      });
+      if (!OPEN_STATUSES.includes(fresh.status)) throw new MetaExceededError("Esta OP ya no está abierta");
+      const plannedNow = Number(fresh.quantityPlanned);
+      const loadedNow = fresh.rolls.reduce((acc, r) => acc + rollProducedKg(order.station as OpStation, r) + Number(r.wasteKg), 0);
+      if (plannedNow > 0 && Math.round((loadedNow + thisRollKg + parsed.data.wasteKg) * 100) > Math.round(plannedNow * 100)) {
+        const left = Math.round((plannedNow - loadedNow) * 100) / 100;
+        throw new MetaExceededError(
+          left <= 0
+            ? "Esta OP ya alcanzó la cantidad planificada — no se pueden cargar más rollos"
+            : `Este rollo se pasa de la cantidad planificada — quedan ${left} kg disponibles de ${plannedNow} kg`
+        );
+      }
       // Se reclama la etiqueta ANTES de crear el rollo, con un update
       // condicional atómico (no un find + create separados) — así dos
       // escaneos casi simultáneos del mismo QR no pueden consumir la misma
@@ -2391,7 +2432,7 @@ productionOrdersRouter.post("/:id/rolls", requireOperarios, async (req, res) => 
     if (err instanceof BultoLabelUnavailableError) {
       return res.status(400).json({ error: "Esa etiqueta de bulto no existe o ya fue usada" });
     }
-    if (err instanceof RollNotHereError || err instanceof MassBalanceError) {
+    if (err instanceof RollNotHereError || err instanceof MassBalanceError || err instanceof MetaExceededError) {
       return res.status(400).json({ error: err.message });
     }
     if (err instanceof SourceRollExhaustedError) {
@@ -2565,7 +2606,7 @@ productionOrdersRouter.post("/:id/quality-check", requireCalidad, async (req, re
     return res.status(400).json({ error: "Esta OP ya tiene un control de calidad registrado" });
   }
 
-  const totalKg = order.rolls.reduce((acc, r) => acc + rollProducedKg(order.station as OpStation, r), 0);
+  const totalKg = Math.round(order.rolls.reduce((acc, r) => acc + rollProducedKg(order.station as OpStation, r), 0) * 100) / 100;
 
   let check;
   try {

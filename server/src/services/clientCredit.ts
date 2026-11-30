@@ -1,4 +1,5 @@
 import type { TxClient } from "./stockService";
+import { facturaBalance } from "./facturaBalance";
 
 /**
  * Saldo pendiente real del cliente: facturas no anuladas, total de ítems
@@ -19,10 +20,8 @@ export async function getClientSaldoPendiente(tx: Pick<TxClient, "factura">, cli
 
   let saldoPendiente = 0;
   for (const f of facturas) {
-    const total = f.items.reduce((sum, it) => sum + Number(it.quantity) * Number(it.unitPrice), 0);
-    const paid = f.payments.reduce((sum, p) => sum + Number(p.amount), 0);
-    const saldo = total - paid;
-    if (saldo > 0.005) saldoPendiente += saldo;
+    const b = facturaBalance(f);
+    if (b.pendiente) saldoPendiente += b.saldo;
   }
-  return saldoPendiente;
+  return Math.round(saldoPendiente * 100) / 100;
 }

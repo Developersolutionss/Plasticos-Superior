@@ -120,14 +120,34 @@ export default function Facturas() {
       queryClient.invalidateQueries({ queryKey: ["facturaPayments", selectedFacturaId] });
       queryClient.invalidateQueries({ queryKey: ["facturas"] });
       setMessage("Pago registrado.");
-    } catch {
-      setError("No se pudo registrar el pago");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudo registrar el pago");
     }
   }
 
   async function handleAnular(id: number) {
-    await api.anularFactura(id);
-    queryClient.invalidateQueries({ queryKey: ["facturas"] });
+    setError(null);
+    try {
+      await api.anularFactura(id);
+      queryClient.invalidateQueries({ queryKey: ["facturas"] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudo anular la factura");
+    }
+  }
+
+  async function handleVoidPayment(paymentId: number) {
+    if (!selectedFacturaId) return;
+    const reason = window.prompt("¿Por qué se anula este pago? (queda registrado)");
+    if (!reason || reason.trim().length < 3) return;
+    setError(null);
+    try {
+      await api.voidPayment(selectedFacturaId, paymentId, reason.trim());
+      queryClient.invalidateQueries({ queryKey: ["facturaPayments", selectedFacturaId] });
+      queryClient.invalidateQueries({ queryKey: ["facturas"] });
+      setMessage("Pago anulado.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudo anular el pago");
+    }
   }
 
   return (
@@ -325,8 +345,13 @@ export default function Facturas() {
                     <span>
                       {METHOD_LABELS[p.method]} {p.notes && `· ${p.notes}`}
                     </span>
-                    <span>
+                    <span className="flex items-center gap-2">
                       ${Number(p.amount).toLocaleString("es-CO")} · {new Date(p.paidAt).toLocaleDateString()}
+                      {selectedFactura.status !== "anulada" && (
+                        <button type="button" onClick={() => handleVoidPayment(p.id)} className="text-red-600 dark:text-red-400 text-xs hover:underline">
+                          Anular
+                        </button>
+                      )}
                     </span>
                   </li>
                 ))}

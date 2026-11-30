@@ -1,4 +1,5 @@
-import { Router } from "express";
+import { Router, type Request } from "express";
+import crypto from "crypto";
 import { prisma } from "../prisma";
 import { parseProductionFile } from "../services/importExcel";
 
@@ -25,14 +26,33 @@ whatsappWebhookRouter.get("/", (req, res) => {
   const token = req.query["hub.verify_token"];
   const challenge = req.query["hub.challenge"];
 
-  if (mode === "subscribe" && token === process.env.WHATSAPP_VERIFY_TOKEN) {
+  // Sin token configurado no se verifica nada (antes "undefined === undefined" pasaba).
+  const expected = process.env.WHATSAPP_VERIFY_TOKEN;
+  if (mode === "subscribe" && expected && token === expected) {
     return res.status(200).send(challenge);
   }
   return res.sendStatus(403);
 });
 
 // Recepción de eventos (mensajes con documento adjunto)
+/**
+ * Solo se aceptan eventos firmados por Meta (cabecera X-Hub-Signature-256,
+ * HMAC del cuerpo con la clave secreta de la app, WHATSAPP_APP_SECRET). Sin
+ * esa clave configurada se rechaza todo: antes cualquiera podía mandar
+ * eventos falsos (revisión de seguridad 2026-11-30).
+ */
+function validMetaSignature(req: Request): boolean {
+  const secret = process.env.WHATSAPP_APP_SECRET;
+  const raw = (req as unknown as { rawBody?: Buffer }).rawBody;
+  const header = req.get("x-hub-signature-256") ?? "";
+  if (!secret || !raw || !header.startsWith("sha256=")) return false;
+  const expected = Buffer.from(crypto.createHmac("sha256", secret).update(raw).digest("hex"));
+  const given = Buffer.from(header.slice("sha256=".length));
+  return expected.length === given.length && crypto.timingSafeEqual(expected, given);
+}
+
 whatsappWebhookRouter.post("/", async (req, res) => {
+  if (!validMetaSignature(req)) return res.sendStatus(403);
   // Responder rápido: Meta espera 200 en <20s o reintenta el evento.
   res.sendStatus(200);
 
@@ -43,7 +63,9 @@ whatsappWebhookRouter.post("/", async (req, res) => {
 
     if (!message || message.type !== "document") return;
 
-    const mediaId = message.document.id;
+    const mediaId = String(message.document.id ?? "");
+    // El id de un archivo de Meta es numérico: cualquier otra cosa no se usa en la URL.
+    if (!/^\d+$/.test(mediaId)) return;
     const filename = message.document.filename ?? "whatsapp-import.xlsx";
 
     if (!process.env.WHATSAPP_ACCESS_TOKEN) {

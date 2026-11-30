@@ -1773,6 +1773,50 @@ describe("órdenes de producción · una OP por proceso (derivación, rollos, ca
     }
   });
 
+  it("revisión 2026-11-30: doble 'Derivar' a la vez crea UNA sola hija; el último rollo que completa la meta exacta entra; dos cargas a la vez no se pasan", async () => {
+    const ids: number[] = [];
+    try {
+      const parent = await prisma.productionOrder.create({
+        data: { orderNumber: `OP-TEST-${Date.now()}`, station: "extrusion", productId, quantityPlanned: 40, status: "en_proceso" },
+      });
+      ids.push(parent.id);
+      await createTestRoll(parent.id, { weightKg: 30 });
+      const derive = () =>
+        fetch(`${baseUrl}/api/production-orders/${parent.id}/derive`, { method: "POST", headers: headersFor("produccion"), body: JSON.stringify({ station: "sellado" }) });
+      const [a, b] = await Promise.all([derive(), derive()]);
+      assert.deepEqual([a.status, b.status].sort(), [201, 400], "una se crea y la otra se rechaza");
+      const hijas = await prisma.productionOrder.findMany({ where: { parentOrderId: parent.id } });
+      assert.equal(hijas.length, 1);
+      ids.unshift(hijas[0].id);
+
+      // Meta con decimales: 20,1 + 20,2 = 40,3 exactos (en flotante da 40,300000000000004).
+      const op = await prisma.productionOrder.create({
+        data: { orderNumber: `OP-TEST-${Date.now()}m`, station: "extrusion", productId, quantityPlanned: 40.3, status: "en_proceso" },
+      });
+      ids.unshift(op.id);
+      const cargar = (kg: number) =>
+        fetch(`${baseUrl}/api/production-orders/${op.id}/rolls`, { method: "POST", headers: headersFor("operario_extrusion"), body: JSON.stringify({ weightKg: kg }) });
+      assert.equal((await cargar(20.1)).status, 201);
+      assert.equal((await cargar(20.2)).status, 201, "el último rollo que completa la meta exacta entra");
+
+      // Dos celulares cargan 25 kg a la vez en una OP de 40: solo entra uno.
+      const op2 = await prisma.productionOrder.create({
+        data: { orderNumber: `OP-TEST-${Date.now()}c`, station: "extrusion", productId, quantityPlanned: 40, status: "en_proceso" },
+      });
+      ids.unshift(op2.id);
+      const c2 = () =>
+        fetch(`${baseUrl}/api/production-orders/${op2.id}/rolls`, { method: "POST", headers: headersFor("operario_extrusion"), body: JSON.stringify({ weightKg: 25 }) });
+      const [r1, r2] = await Promise.all([c2(), c2()]);
+      assert.deepEqual([r1.status, r2.status].sort(), [201, 400]);
+      assert.equal(await prisma.productionRoll.count({ where: { productionOrderId: op2.id } }), 1);
+    } finally {
+      for (const id of ids) {
+        await prisma.productionRoll.deleteMany({ where: { productionOrderId: id } }).catch(() => {});
+        await prisma.productionOrder.delete({ where: { id } }).catch(() => {});
+      }
+    }
+  });
+
   it("QR de muestra para la prueba de impresión: lo pide cualquier operario (va antes de /:id)", async () => {
     const res = await fetch(`${baseUrl}/api/production-orders/label-sample-qr`, { headers: headersFor("operario_sellado") });
     assert.equal(res.status, 200);
@@ -3951,7 +3995,20 @@ describe("cotizaciones → pedido → factura → pagos", () => {
     assert.equal(factura.status, "emitida");
     assert.equal(Number(factura.items[0].quantity), 6);
 
+    // Una sola factura vigente por pedido (antes un doble clic la duplicaba).
+    const facDup = await fetch(`${baseUrl}/api/facturas/desde-pedido/${pedido.id}`, { method: "POST", headers: headersFor("ventas") });
+    assert.equal(facDup.status, 400);
+    assert.match(((await facDup.json()) as { error: string }).error, /ya tiene la factura/);
+
     const total = 6 * unitPrice;
+
+    // Un abono mayor que el saldo se rechaza (antes dejaba saldo negativo).
+    const sobrepago = await fetch(`${baseUrl}/api/facturas/${factura.id}/payments`, {
+      method: "POST",
+      headers: headersFor("ventas"),
+      body: JSON.stringify({ amount: total + 1, method: "transferencia" }),
+    });
+    assert.equal(sobrepago.status, 400);
 
     // 6. Abono parcial → pagada_parcial.
     const pagoParcial = await fetch(`${baseUrl}/api/facturas/${factura.id}/payments`, {
@@ -3973,7 +4030,30 @@ describe("cotizaciones → pedido → factura → pagos", () => {
     facturaActual = await prisma.factura.findUnique({ where: { id: factura.id } });
     assert.equal(facturaActual!.status, "pagada");
 
-    // 8. Anular: acción manual; después no admite más pagos.
+    // 8. Con pagos no se anula la factura: primero se anulan los pagos (con motivo).
+    const anularConPagos = await fetch(`${baseUrl}/api/facturas/${factura.id}/anular`, { method: "PATCH", headers: headersFor("ventas") });
+    assert.equal(anularConPagos.status, 400);
+    const pagos = await prisma.payment.findMany({ where: { facturaId: factura.id } });
+    assert.equal(
+      (await fetch(`${baseUrl}/api/facturas/${factura.id}/payments/${pagos[0].id}`, { method: "DELETE", headers: headersFor("ventas"), body: JSON.stringify({ reason: "x" }) })).status,
+      400,
+      "anular un pago exige motivo"
+    );
+    const voidRes = await fetch(`${baseUrl}/api/facturas/${factura.id}/payments/${pagos[0].id}`, {
+      method: "DELETE",
+      headers: headersFor("ventas"),
+      body: JSON.stringify({ reason: "Abono duplicado" }),
+    });
+    assert.equal(voidRes.status, 204);
+    facturaActual = await prisma.factura.findUnique({ where: { id: factura.id } });
+    assert.equal(facturaActual!.status, "pagada_parcial", "al anular un pago la factura vuelve a parcial");
+    const auditPago = await prisma.auditLog.findFirst({ where: { tableName: "Payment", recordId: pagos[0].id, action: "delete" } });
+    assert.ok(auditPago, "el pago anulado queda en la bitácora");
+    await fetch(`${baseUrl}/api/facturas/${factura.id}/payments/${pagos[1].id}`, {
+      method: "DELETE",
+      headers: headersFor("ventas"),
+      body: JSON.stringify({ reason: "Prueba" }),
+    });
     const anular = await fetch(`${baseUrl}/api/facturas/${factura.id}/anular`, {
       method: "PATCH",
       headers: headersFor("ventas"),

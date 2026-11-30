@@ -49,7 +49,27 @@ function formatApiError(error: unknown): string | null {
   return null;
 }
 
+/**
+ * Doble toque / doble clic (revisión 2026-11-30): si sale un envío idéntico
+ * (mismo método, ruta y datos) mientras el anterior sigue en camino, se
+ * reutiliza el mismo en vez de mandar otro. Así un doble toque en "Crear OP",
+ * "Crear pedido", "Asignar"... no duplica nada, en todas las pantallas a la
+ * vez. Las lecturas (GET) y las subidas de archivos no pasan por acá.
+ */
+const inflight = new Map<string, Promise<unknown>>();
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const method = (options.method ?? "GET").toUpperCase();
+  if (method === "GET" || (options.body != null && typeof options.body !== "string")) return send<T>(path, options);
+  const key = `${method} ${path} ${options.body ?? ""}`;
+  const pending = inflight.get(key);
+  if (pending) return pending as Promise<T>;
+  const p = send<T>(path, options).finally(() => inflight.delete(key));
+  inflight.set(key, p);
+  return p;
+}
+
+async function send<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getToken();
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
@@ -825,6 +845,9 @@ export const api = {
     facturaId: number,
     data: { amount: number; method: "efectivo" | "transferencia" | "cheque" | "tarjeta" | "otro"; paidAt?: string; notes?: string }
   ) => request<any>(`/facturas/${facturaId}/payments`, { method: "POST", body: JSON.stringify(data) }),
+  /** Anula un abono registrado por error (queda en la bitácora con el motivo). */
+  voidPayment: (facturaId: number, paymentId: number, reason: string) =>
+    request<void>(`/facturas/${facturaId}/payments/${paymentId}`, { method: "DELETE", body: JSON.stringify({ reason }) }),
 
   getAuditLog: (params?: { tableName?: string; recordId?: number; page?: number; pageSize?: number }) => {
     const qs = new URLSearchParams();

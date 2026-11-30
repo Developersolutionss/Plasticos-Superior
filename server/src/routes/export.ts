@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { prisma } from "../prisma";
+import { facturaBalance } from "../services/facturaBalance";
 import { requireAuth, requireRole, ROLES } from "../middleware/auth";
 import { getStockByCategory } from "../services/stockService";
 import { ROLL_CODE_PREFIX, type OpStation } from "../services/opTemplates";
@@ -116,15 +117,14 @@ exportRouter.get("/facturas", requireVentas, async (req, res) => {
     orderBy: { createdAt: "desc" },
   });
   const rows = facturas.map((f) => {
-    const total = f.items.reduce((sum, it) => sum + Number(it.quantity) * Number(it.unitPrice), 0);
-    const pagado = f.payments.reduce((sum, p) => sum + Number(p.amount), 0);
+    const { total, paid: pagado, saldo } = facturaBalance(f);
     return {
       invoiceNumber: f.invoiceNumber,
       cliente: f.client.name,
       estado: humanize(f.status),
       total,
       pagado,
-      saldo: total - pagado,
+      saldo,
       fecha: f.createdAt,
     };
   });
@@ -152,11 +152,14 @@ exportRouter.get("/clientes", requireVentas, async (_req, res) => {
     orderBy: { name: "asc" },
   });
   const rows = clients.map((c) => {
-    const saldoPendiente = c.facturas.reduce((sum, f) => {
-      const total = f.items.reduce((s, it) => s + Number(it.quantity) * Number(it.unitPrice), 0);
-      const paid = f.payments.reduce((s, p) => s + Number(p.amount), 0);
-      return sum + (total - paid);
-    }, 0);
+    // Mismo criterio que la ficha del cliente: solo lo que falta por pagar.
+    const saldoPendiente =
+      Math.round(
+        c.facturas.reduce((sum, f) => {
+          const b = facturaBalance(f);
+          return sum + (b.pendiente ? b.saldo : 0);
+        }, 0) * 100
+      ) / 100;
     return {
       nombre: c.name,
       limiteCredito: Number(c.creditLimit ?? 0),

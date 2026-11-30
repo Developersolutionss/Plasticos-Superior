@@ -4,6 +4,7 @@ import crypto from "crypto";
 import path from "path";
 import fs from "fs";
 import { z } from "zod";
+import { facturaBalance } from "../services/facturaBalance";
 import { prisma } from "../prisma";
 import { requireAuth, requireRole, ROLES } from "../middleware/auth";
 import { boostValue, isHot, nextCycle, nextVisitState, HOT_THRESHOLD } from "../services/frequency";
@@ -18,8 +19,12 @@ clientsRouter.use(requireAuth);
  * GET va ANTES del guard general de Ventas de acá abajo, con su propio
  * permiso ampliado. El resto del CRM (contactos, direcciones, cotizaciones,
  * cualquier mutación) sigue siendo dominio exclusivo de Ventas/Pedidos. */
-clientsRouter.get("/", requireRole(...ROLES.VENTAS, ...ROLES.ALMACEN, ...ROLES.PRODUCCION_GESTION), async (_req, res) => {
+clientsRouter.get("/", requireRole(...ROLES.VENTAS, ...ROLES.ALMACEN, ...ROLES.PRODUCCION_GESTION), async (req, res) => {
   const clients = await prisma.client.findMany({ where: { active: true }, orderBy: { name: "asc" } });
+  // El límite de crédito es de Ventas: Almacén y Producción no lo ven (revisión 2026-11-30).
+  if (!(ROLES.VENTAS as string[]).includes(req.user!.role)) {
+    return res.json(clients.map(({ creditLimit: _c, ...rest }) => rest));
+  }
   res.json(clients);
 });
 
@@ -265,23 +270,19 @@ clientsRouter.get("/:id/cartera", async (req, res) => {
     orderBy: { createdAt: "desc" },
   });
 
+  // Mismo cálculo (en centavos) que facturas, dashboard y Excel.
   const facturasConSaldo = facturas.map((f) => {
-    const total = f.items.reduce((sum, it) => sum + Number(it.quantity) * Number(it.unitPrice), 0);
-    const paid = f.payments.reduce((sum, p) => sum + Number(p.amount), 0);
-    const saldo = total - paid;
-    // Tolerancia de medio centavo: un residuo de punto flotante entre pagos
-    // parciales (ej. 1499.995 en vez de 1500.00) no debe hacer figurar una
-    // factura ya cobrada por completo como "pendiente".
-    const vencida = f.dueDate != null && f.dueDate < new Date() && saldo > 0.005;
-    return { id: f.id, invoiceNumber: f.invoiceNumber, status: f.status, total, paid, saldo, dueDate: f.dueDate, vencida };
+    const { total, paid, saldo, pendiente } = facturaBalance(f);
+    const vencida = f.dueDate != null && f.dueDate < new Date() && pendiente;
+    return { id: f.id, invoiceNumber: f.invoiceNumber, status: f.status, total, paid, saldo, pendiente, dueDate: f.dueDate, vencida };
   });
 
-  const saldoPendiente = facturasConSaldo.reduce((sum, f) => sum + (f.saldo > 0.005 ? f.saldo : 0), 0);
+  const saldoPendiente = Math.round(facturasConSaldo.reduce((sum, f) => sum + (f.pendiente ? f.saldo : 0), 0) * 100) / 100;
 
   res.json({
     creditLimit: client.creditLimit,
     saldoPendiente,
-    facturasPendientes: facturasConSaldo.filter((f) => f.saldo > 0.005),
+    facturasPendientes: facturasConSaldo.filter((f) => f.pendiente),
   });
 });
 

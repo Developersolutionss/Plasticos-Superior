@@ -1,4 +1,8 @@
 import "dotenv/config";
+// El VPS está en UTC: sin esto los límites de "día" de los reportes y
+// filtros quedaban corridos 5 horas (un rollo de las 7:30 p. m. caía al día
+// siguiente). Las fechas se siguen guardando en UTC en la base.
+process.env.TZ = process.env.TZ || "America/Bogota";
 import express from "express";
 import cors from "cors";
 import path from "path";
@@ -41,7 +45,15 @@ app.use((_req, res, next) => {
   next();
 });
 app.use(cors());
-app.use(express.json());
+// Se guarda el cuerpo crudo para poder verificar la firma de Meta en el
+// webhook de WhatsApp (ver routes/whatsappWebhook.ts).
+app.use(
+  express.json({
+    verify: (req, _res, buf) => {
+      (req as unknown as { rawBody?: Buffer }).rawBody = buf;
+    },
+  })
+);
 
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
