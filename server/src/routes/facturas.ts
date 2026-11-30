@@ -6,6 +6,7 @@ import { withSequentialNumberRetry } from "../services/sequentialNumber";
 import type { TxClient } from "../services/stockService";
 import { buildDocumentPdf, formatCOP, pdfToBuffer } from "../services/pdfDocument";
 import { facturaBalance, facturaStatusFor } from "../services/facturaBalance";
+import { dateOnly } from "../services/dateRange";
 
 export const facturasRouter = Router();
 facturasRouter.use(requireAuth);
@@ -58,7 +59,8 @@ facturasRouter.get("/:id/pdf", async (req, res) => {
     number: factura.invoiceNumber,
     cliente: factura.client.name,
     fecha: factura.createdAt,
-    metaLines: factura.dueDate ? [`Vencimiento: ${factura.dueDate.toLocaleDateString("es-CO")}`] : undefined,
+    // Fecha "solo día": se muestra en UTC para que sea la tipeada (ver dateOnly).
+    metaLines: factura.dueDate ? [`Vencimiento: ${factura.dueDate.toLocaleDateString("es-CO", { timeZone: "UTC" })}`] : undefined,
     items: factura.items.map((it) => ({
       producto: it.product.name,
       cantidad: Number(it.quantity),
@@ -120,7 +122,7 @@ facturasRouter.post("/", requireVentas, async (req, res) => {
           invoiceNumber,
           clientId: parsed.data.clientId,
           notes: parsed.data.notes,
-          dueDate: parsed.data.dueDate ? new Date(parsed.data.dueDate) : undefined,
+          dueDate: parsed.data.dueDate ? dateOnly(parsed.data.dueDate) : undefined,
           createdById: req.user!.userId,
           items: {
             create: parsed.data.items.map((item) => ({
@@ -179,7 +181,7 @@ facturasRouter.post("/desde-pedido/:pedidoId", requireVentas, async (req, res) =
           invoiceNumber,
           clientId: pedido.clientId,
           pedidoId: pedido.id,
-          dueDate: parsedBody.data?.dueDate ? new Date(parsedBody.data.dueDate) : undefined,
+          dueDate: parsedBody.data?.dueDate ? dateOnly(parsedBody.data.dueDate) : undefined,
           createdById: req.user!.userId,
           items: {
             create: latestVersion.items.map((item) => ({

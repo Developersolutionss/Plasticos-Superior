@@ -40,7 +40,7 @@ function totalPaid(payments: any[]) {
   return payments.reduce((sum, p) => sum + Number(p.amount), 0);
 }
 function isVencida(f: any, saldo: number) {
-  return Boolean(f.dueDate) && new Date(f.dueDate) < new Date() && saldo > 0;
+  return Boolean(f.dueDate) && new Date(f.dueDate) < new Date() && Math.round(saldo * 100) > 0;
 }
 
 export default function Facturas() {
@@ -327,7 +327,7 @@ export default function Facturas() {
                 <div className="text-right space-y-1">
                   {selectedFactura.dueDate && (
                     <p className={vencida ? "text-rose-700 dark:text-rose-400 font-medium" : "text-slate-500 dark:text-slate-400"}>
-                      Vence: {new Date(selectedFactura.dueDate).toLocaleDateString()} {vencida && "· Vencida"}
+                      Vence: {new Date(selectedFactura.dueDate).toLocaleDateString(undefined, { timeZone: "UTC" })} {vencida && "· Vencida"}
                     </p>
                   )}
                   <p>Total: ${t.toLocaleString("es-CO")}</p>

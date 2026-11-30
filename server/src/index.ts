@@ -27,6 +27,7 @@ import { warehouseRouter } from "./routes/warehouse";
 import { publicLocationRouter } from "./routes/publicLocation";
 import { dashboardRouter } from "./routes/dashboard";
 import { exportRouter } from "./routes/export";
+import { InvalidDateError } from "./services/dateRange";
 import { printersRouter, printJobsRouter, printAgentRouter } from "./routes/printers";
 import { scheduleFrecuentesReset } from "./services/frecuentesReset";
 import { scheduleStalledAlerts } from "./services/stalledAlerts";
@@ -102,6 +103,15 @@ app.use("/api/export", exportRouter);
 app.use("/webhook/whatsapp", whatsappWebhookRouter);
 
 const port = process.env.PORT ? Number(process.env.PORT) : 4000;
+// Manejador de errores final: una fecha mal escrita es un 400 claro; lo
+// demás, un 500 con mensaje genérico en español (y el detalle en el log).
+app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (err instanceof InvalidDateError) return res.status(400).json({ error: `Fecha inválida: ${err.message}` });
+  console.error(err);
+  if (res.headersSent) return;
+  res.status(500).json({ error: "Error interno del servidor" });
+});
+
 app.listen(port, () => {
   console.log(`API escuchando en http://localhost:${port}`);
 });

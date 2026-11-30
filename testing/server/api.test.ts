@@ -8552,6 +8552,14 @@ describe("seguridad (revisión 2026-11-30)", () => {
     assert.equal(res.status, 403, "ya no es de Ventas");
   });
 
+  it("fechas 'solo día' (vencimiento, válida hasta): se ven como el día tipeado en Colombia y en UTC", async () => {
+    const { dateOnly } = await import("../../server/src/services/dateRange");
+    const d = dateOnly("2026-12-15");
+    assert.equal(d.toLocaleDateString("es-CO", { timeZone: "America/Bogota" }), "15/12/2026");
+    assert.equal(d.toLocaleDateString("es-CO", { timeZone: "UTC" }), "15/12/2026");
+    assert.throws(() => dateOnly("no-es-fecha"));
+  });
+
   it("login con límite de intentos por correo (429), sin revelar si el correo existe", async () => {
     const email = `noexiste-${Date.now()}@empresa.com`;
     const intento = () =>

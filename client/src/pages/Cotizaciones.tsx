@@ -274,7 +274,7 @@ export default function Cotizaciones() {
                     <td className="p-3 font-medium">{c.quoteNumber}</td>
                     <td className="p-3">{c.client.name}</td>
                     <td className="p-3">${total(c).toLocaleString("es-CO")}</td>
-                    <td className="p-3">{c.validUntil ? new Date(c.validUntil).toLocaleDateString() : "-"}</td>
+                    <td className="p-3">{c.validUntil ? new Date(c.validUntil).toLocaleDateString(undefined, { timeZone: "UTC" }) : "-"}</td>
                     <td className="p-3">
                       <select
                         className="text-xs rounded-full px-2 py-1 border bg-slate-50 dark:bg-slate-800"
@@ -318,7 +318,7 @@ export default function Cotizaciones() {
                 </div>
                 <p className="text-sm text-slate-600 dark:text-slate-300">{c.client.name}</p>
                 <p className="text-sm text-slate-500 dark:text-slate-400">
-                  Válida hasta: {c.validUntil ? new Date(c.validUntil).toLocaleDateString() : "-"}
+                  Válida hasta: {c.validUntil ? new Date(c.validUntil).toLocaleDateString(undefined, { timeZone: "UTC" }) : "-"}
                 </p>
                 <select
                   className="w-full text-xs rounded-full px-2 py-1.5 border bg-slate-50 dark:bg-slate-800"

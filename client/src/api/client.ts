@@ -92,6 +92,12 @@ async function send<T>(path: string, options: RequestInit = {}): Promise<T> {
     if (res.status === 401 && token) {
       localStorage.removeItem("token");
       localStorage.removeItem("user");
+      // La recarga a /login borra la caché en memoria; la del service worker se borra acá.
+      try {
+        if (typeof caches !== "undefined") void caches.delete("inventory-cache");
+      } catch {
+        // Sin Cache API.
+      }
       if (!window.location.pathname.startsWith("/login")) {
         window.location.href = "/login";
       }

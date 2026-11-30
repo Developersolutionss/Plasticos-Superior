@@ -17,12 +17,20 @@ export function hasUnsavedWork(): boolean {
 }
 
 /** Corre `apply` apenas no haya trabajo sin guardar (revisa cada 15 s). */
+let waiting: (() => void) | null = null;
+
 export function whenNoUnsavedWork(apply: () => void) {
   if (!hasUnsavedWork()) return apply();
+  // Si ya hay una espera en curso, solo se actualiza qué hacer al terminar.
+  const alreadyWaiting = waiting !== null;
+  waiting = apply;
+  if (alreadyWaiting) return;
   const timer = setInterval(() => {
-    if (!hasUnsavedWork()) {
+    if (!hasUnsavedWork() && waiting) {
       clearInterval(timer);
-      apply();
+      const run = waiting;
+      waiting = null;
+      run();
     }
   }, 15_000);
 }

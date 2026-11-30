@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import { prisma } from "../prisma";
+import { dateOnly } from "../services/dateRange";
 import { requireAuth, requireRole, ROLES } from "../middleware/auth";
 import { withSequentialNumberRetry } from "../services/sequentialNumber";
 import { buildDocumentPdf, formatCOP, pdfToBuffer } from "../services/pdfDocument";
@@ -40,7 +41,7 @@ cotizacionesRouter.get("/:id/pdf", async (req, res) => {
     number: cotizacion.quoteNumber,
     cliente: cotizacion.client.name,
     fecha: cotizacion.createdAt,
-    metaLines: cotizacion.validUntil ? [`Válida hasta: ${cotizacion.validUntil.toLocaleDateString("es-CO")}`] : undefined,
+    metaLines: cotizacion.validUntil ? [`Válida hasta: ${cotizacion.validUntil.toLocaleDateString("es-CO", { timeZone: "UTC" })}`] : undefined,
     items: cotizacion.items.map((it) => ({
       producto: it.product.name,
       cantidad: Number(it.quantity),
@@ -99,7 +100,7 @@ cotizacionesRouter.post("/", requireVentas, async (req, res) => {
       data: {
         quoteNumber,
         clientId: parsed.data.clientId,
-        validUntil: parsed.data.validUntil ? new Date(parsed.data.validUntil) : undefined,
+        validUntil: parsed.data.validUntil ? dateOnly(parsed.data.validUntil) : undefined,
         notes: parsed.data.notes,
         createdById: req.user!.userId,
         items: {
