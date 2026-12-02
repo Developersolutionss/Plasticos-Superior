@@ -250,7 +250,8 @@ function materialParaStation(specs: unknown): OpStation | null {
  *   vuelven en camión a la bodega principal (`finished: true`); de ahí salen
  *   los despachos a clientes.
  */
-rollTransfersRouter.get("/inventory", async (_req, res) => {
+/** Inventario de bodegas: dónde está cada rollo/bulto con saldo (ver GET /inventory). */
+export async function computeWarehouseInventory() {
   // La base devuelve solo los rollos que hoy están en alguna bodega, en vez
   // de traer todos (con el tiempo serían miles) y filtrar acá: material con
   // saldo, o producto terminado que todavía no salió hacia un cliente. Es el
@@ -295,7 +296,7 @@ rollTransfersRouter.get("/inventory", async (_req, res) => {
           station: true,
           status: true,
           isFinalStage: true,
-          product: { select: { name: true, sku: true } },
+          product: { select: { id: true, name: true, sku: true, measure: true, measureUnit: true, calibre: true, color: true } },
           client: { select: { id: true, name: true } },
         },
       },
@@ -407,7 +408,11 @@ rollTransfersRouter.get("/inventory", async (_req, res) => {
       items,
     };
   });
-  res.json({ staleDays: STALE_DAYS, staleTransitHours: STALE_TRANSIT_HOURS, warehouses, inTransit: inTransit.sort((a, b) => b.hours - a.hours) });
+  return { staleDays: STALE_DAYS, staleTransitHours: STALE_TRANSIT_HOURS, warehouses, inTransit: inTransit.sort((a, b) => b.hours - a.hours) };
+}
+
+rollTransfersRouter.get("/inventory", async (_req, res) => {
+  res.json(await computeWarehouseInventory());
 });
 
 const countSchema = z.object({

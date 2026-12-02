@@ -6,6 +6,7 @@ import { applyMovement, getLowStockAlerts, getStockByCategory, InsufficientStock
 import { reservedByProduct } from "../services/reservations";
 import { clientReservations } from "../services/reservations";
 import { extrusionRollsInventory } from "../services/extrusionRolls";
+import { computeWarehouseInventory } from "./rollTransfers";
 
 export const inventoryRouter = Router();
 inventoryRouter.use(requireAuth);
@@ -29,6 +30,67 @@ inventoryRouter.get("/client-reservations", requireExistencias, async (_req, res
  * cuántos kilos, general vs. de cada cliente (ver services/extrusionRolls.ts). */
 inventoryRouter.get("/extrusion-rolls", requireExistencias, async (_req, res) => {
   res.json(await extrusionRollsInventory());
+});
+
+/**
+ * Existencias separadas por bodega (pedido del cliente 2026-12-02: "tenemos
+ * que tener separado el inventario de las bodegas extrusión, principal,
+ * sellado y precorte"): en cada bodega, qué productos hay físicamente, con
+ * cuántos rollos/bultos y cuántos kilos (saldo), y para qué clientes. Sale de
+ * la ubicación de cada rollo (despachos a bodegas), igual que Inventario de
+ * bodegas. El stock de producto terminado en kilos sigue en GET /.
+ */
+inventoryRouter.get("/by-warehouse", requireExistencias, async (_req, res) => {
+  const inv = await computeWarehouseInventory();
+  const warehouses = inv.warehouses.map((w) => {
+    const byProduct = new Map<
+      number,
+      {
+        productId: number;
+        sku: string;
+        name: string;
+        measure: string | null;
+        measureUnit: string | null;
+        calibre: string | null;
+        color: string | null;
+        rollCount: number;
+        finishedCount: number;
+        kg: number;
+        clients: string[];
+      }
+    >();
+    for (const item of w.items as any[]) {
+      const p = item.productionOrder.product;
+      const row = byProduct.get(p.id) ?? {
+        productId: p.id,
+        sku: p.sku,
+        name: p.name,
+        measure: p.measure,
+        measureUnit: p.measureUnit,
+        calibre: p.calibre,
+        color: p.color,
+        rollCount: 0,
+        finishedCount: 0,
+        kg: 0,
+        clients: [] as string[],
+      };
+      row.rollCount += 1;
+      if (item.finished) row.finishedCount += 1;
+      row.kg = Math.round((row.kg + item.remainingKg) * 100) / 100;
+      const client = item.productionOrder.client?.name;
+      if (client && !row.clients.includes(client)) row.clients.push(client);
+      byProduct.set(p.id, row);
+    }
+    return {
+      station: w.station,
+      label: w.label,
+      rollCount: w.rollCount,
+      totalKg: w.totalKg,
+      inTransitCount: w.inTransitCount,
+      products: [...byProduct.values()].sort((a, b) => b.kg - a.kg),
+    };
+  });
+  res.json({ warehouses });
 });
 
 inventoryRouter.get("/alerts", requireExistencias, async (_req, res) => {

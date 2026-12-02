@@ -10,7 +10,7 @@ vi.mock("../../client/src/api/client", async () => {
   const actual = await vi.importActual<typeof import("../../client/src/api/client")>("../../client/src/api/client");
   return {
     ApiError: actual.ApiError,
-    api: { getClientReservations: vi.fn(), getInventory: vi.fn(), getAlerts: vi.fn(), getExtrusionRolls: vi.fn() },
+    api: { getClientReservations: vi.fn(), getInventory: vi.fn(), getAlerts: vi.fn(), getExtrusionRolls: vi.fn(), getInventoryByWarehouse: vi.fn().mockResolvedValue({ warehouses: [] }) },
   };
 });
 
@@ -97,7 +97,7 @@ describe("Existencias: total, reservado y disponible", () => {
     expect(screen.getByRole("tab", { name: /^Por cliente/ })).toHaveAttribute("aria-selected", "true");
     const acme = (await screen.findByText("Cliente ACME", { selector: "p" })).closest("section") as HTMLElement;
     expect(within(acme).getByText("SELL-10").closest("li")).toHaveTextContent("SELL-10 · 15 kg");
-    await userEvent.setup().click(screen.getByRole("tab", { name: "Stock general" }));
+    await userEvent.setup().click(screen.getByRole("tab", { name: "Bodega principal" }));
     expect(screen.getByRole("columnheader", { name: "Stock general" })).toBeInTheDocument();
   });
 });

@@ -238,6 +238,28 @@ export interface OpeningStockResult {
   rolls: { id: number; code: string; ticket: string | null; weightKg: number; possessionToken: string; qrDataUrl: string; rollNumber?: number }[];
 }
 
+/** Una bodega en Existencias → por bodega (ver GET /inventory/by-warehouse). */
+export interface WarehouseStockSummary {
+  station: string;
+  label: string;
+  rollCount: number;
+  totalKg: number;
+  inTransitCount: number;
+  products: {
+    productId: number;
+    sku: string;
+    name: string;
+    measure: string | null;
+    measureUnit: string | null;
+    calibre: string | null;
+    color: string | null;
+    rollCount: number;
+    finishedCount: number;
+    kg: number;
+    clients: string[];
+  }[];
+}
+
 export interface WarehouseInventory {
   staleDays: number;
   staleTransitHours: number;
@@ -302,6 +324,8 @@ export const api = {
 
   getInventory: (category?: string) => request<any[]>(`/inventory${category ? `?category=${category}` : ""}`),
   getAlerts: () => request<any[]>("/inventory/alerts"),
+  /** Existencias separadas por bodega: qué hay en cada una, por producto. */
+  getInventoryByWarehouse: () => request<{ warehouses: WarehouseStockSummary[] }>("/inventory/by-warehouse"),
   /** Rollos de Extrusión con material sin consumir, por producto. */
   getExtrusionRolls: () => request<ExtrusionRollsByProduct[]>("/inventory/extrusion-rolls"),
   /** Lo fabricado para cada cliente que todavía no se le despachó. */

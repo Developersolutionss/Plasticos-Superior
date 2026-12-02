@@ -1817,6 +1817,41 @@ describe("órdenes de producción · una OP por proceso (derivación, rollos, ca
     }
   });
 
+  it("Existencias por bodega: cada bodega muestra lo que tiene físicamente, por producto (rollos y kilos)", async () => {
+    const res = await fetch(`${baseUrl}/api/production-orders/opening-stock`, {
+      method: "POST",
+      headers: headersFor("produccion"),
+      body: JSON.stringify({ productId, warehouse: "sellado", rolls: [{ weightKg: 21.9 }, { weightKg: 29.4 }] }),
+    });
+    assert.equal(res.status, 201);
+    const { order } = (await res.json()) as { order: { id: number } };
+    try {
+      const inv = await fetch(`${baseUrl}/api/inventory/by-warehouse`, { headers: headersFor("ventas") });
+      assert.equal(inv.status, 200, "Ventas también ve Existencias");
+      const body = (await inv.json()) as { warehouses: { station: string; products: { productId: number; rollCount: number; kg: number }[] }[] };
+      assert.deepEqual(
+        body.warehouses.map((w) => w.station),
+        ["extrusion", "impresion", "sellado", "precorte", "embobinado", "principal"]
+      );
+      const sellado = body.warehouses.find((w) => w.station === "sellado")!;
+      const row = sellado.products.find((p) => p.productId === productId)!;
+      assert.ok(row.rollCount >= 2);
+      assert.ok(row.kg >= 51.3);
+      const extrusion = body.warehouses.find((w) => w.station === "extrusion")!;
+      const enExtrusion = await prisma.productionRoll.findMany({ where: { productionOrderId: order.id } });
+      assert.equal(enExtrusion.length, 2);
+      assert.equal(
+        extrusion.products.some((p) => p.productId === productId && p.rollCount >= 2 && Math.abs(p.kg - row.kg) < 0.01),
+        false,
+        "los rollos que están en Sellado no se cuentan en Extrusión"
+      );
+      assert.equal((await fetch(`${baseUrl}/api/inventory/by-warehouse`, { headers: headersFor("operario_sellado") })).status, 403);
+    } finally {
+      await prisma.productionRoll.deleteMany({ where: { productionOrderId: order.id } });
+      await prisma.productionOrder.delete({ where: { id: order.id } });
+    }
+  });
+
   it("QR de muestra para la prueba de impresión: lo pide cualquier operario (va antes de /:id)", async () => {
     const res = await fetch(`${baseUrl}/api/production-orders/label-sample-qr`, { headers: headersFor("operario_sellado") });
     assert.equal(res.status, 200);

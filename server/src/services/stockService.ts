@@ -190,6 +190,10 @@ export async function getStockByCategory() {
       name: p.name,
       category: p.category,
       measure: p.measure,
+      // Para mostrar "Bolsa · 55x70 cm · cal 2.5 · Negro" (varias referencias comparten nombre).
+      measureUnit: p.measureUnit,
+      calibre: p.calibre,
+      color: p.color,
       unit: p.unit,
       minStock,
       currentStock,
