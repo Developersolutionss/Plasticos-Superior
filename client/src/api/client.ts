@@ -180,7 +180,15 @@ export interface WarehouseRoll {
   label: string | null;
   weightKg: number;
   remainingKg: number;
-  productionOrder: { id: number; orderNumber: string; product: { name: string; sku: string }; client: { id: number; name: string } | null };
+  productionOrder: {
+    id: number;
+    orderNumber: string;
+    /** N° de la orden de extrusión de su planilla (inventario inicial). */
+    extrusionOrderRef?: string | null;
+    openingStock?: boolean;
+    product: { name: string; sku: string; measure?: string | null; measureUnit?: string | null; calibre?: string | null; color?: string | null };
+    client: { id: number; name: string } | null;
+  };
   lastCount: { createdAt: string; newKg: string; createdBy: { name: string } } | null;
   since: string;
   days: number;
@@ -735,14 +743,18 @@ export const api = {
     productId: number;
     clientId?: number;
     warehouse: string;
-    rolls: { weightKg: number; ticket?: string }[];
+    rolls: { weightKg: number; ticket?: string; operator?: string }[];
     notes?: string;
     /** Sumar a esta OP de inventario inicial en vez de crear otra. */
     orderId?: number;
+    /** N° de la orden de extrusión de su planilla (ej. 4105). */
+    extrusionOrderRef?: string;
+    /** Día de extrusión (YYYY-MM-DD). */
+    extrusionDate?: string;
   }) => request<OpeningStockResult>("/production-orders/opening-stock", { method: "POST", body: JSON.stringify(data) }),
   /** OPs de inventario inicial del producto/cliente a las que todavía se les pueden sumar rollos. */
   getOpeningStockOrders: (productId: number, clientId?: number) =>
-    request<{ id: number; orderNumber: string; createdAt: string; rollCount: number; totalKg: number }[]>(
+    request<{ id: number; orderNumber: string; extrusionOrderRef: string | null; createdAt: string; rollCount: number; totalKg: number }[]>(
       `/production-orders/opening-stock-orders?productId=${productId}${clientId ? `&clientId=${clientId}` : ""}`
     ),
   /** Ajuste por conteo físico (solo Gestión): el saldo pasa a ser `countedKg`. */

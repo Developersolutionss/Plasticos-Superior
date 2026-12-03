@@ -293,6 +293,8 @@ export async function computeWarehouseInventory() {
         select: {
           id: true,
           orderNumber: true,
+          extrusionOrderRef: true,
+          openingStock: true,
           station: true,
           status: true,
           isFinalStage: true,

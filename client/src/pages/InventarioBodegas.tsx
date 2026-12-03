@@ -1,7 +1,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { AlertTriangle, ArrowRight, Clock, PackagePlus, Scale, ScanLine, Send, Warehouse } from "lucide-react";
+import { AlertTriangle, ArrowRight, ChevronDown, ChevronRight, Clock, PackagePlus, Scale, ScanLine, Send, Warehouse } from "lucide-react";
+import { nameWithMeasure } from "../lib/productMeasure";
 import { api, type WarehouseInventory, type WarehouseRoll } from "../api/client";
 import { useAuth, type UserRole } from "../auth/AuthContext";
 import AsyncState from "../components/AsyncState";
@@ -203,6 +204,78 @@ function RollRow({
   );
 }
 
+/**
+ * Los rollos de una misma orden, juntos (pedido del cliente 2026-12-03: "lo
+ * que debe ver es el número de la orden y cuando le dé click, ahí sí que
+ * salgan los rollos"). La cabecera dice la OP, la orden de extrusión de la
+ * planilla, el producto, el cliente, cuántos rollos y cuántos kilos; al
+ * tocarla se despliegan. Una orden con un solo rollo se muestra directo.
+ */
+function OrderGroup({
+  rolls,
+  canCount,
+  staleDays,
+  located,
+}: {
+  rolls: WarehouseRoll[];
+  canCount: boolean;
+  staleDays: number;
+  located: { code: string } | null;
+}) {
+  const hasLocated = !!located && rolls.some((r) => r.code === located.code);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (hasLocated) setOpen(true);
+  }, [hasLocated, located]);
+  const row = (r: WarehouseRoll) => (
+    <RollRow key={r.rollId} roll={r} canCount={canCount} staleDays={staleDays} located={located?.code === r.code ? located : null} />
+  );
+  if (rolls.length === 1) return row(rolls[0]);
+  const op = rolls[0].productionOrder;
+  const kg = Math.round(rolls.reduce((acc, r) => acc + r.remainingKg, 0) * 100) / 100;
+  const stale = rolls.some((r) => r.stale);
+  return (
+    <li>
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className={`w-full text-left px-4 py-3 flex flex-wrap items-start justify-between gap-2 hover:bg-slate-50 dark:hover:bg-slate-800 ${stale ? "bg-amber-50 dark:bg-amber-950/30" : ""}`}
+      >
+        <span className="flex items-start gap-2">
+          {open ? <ChevronDown size={16} className="mt-0.5 shrink-0" aria-hidden="true" /> : <ChevronRight size={16} className="mt-0.5 shrink-0" aria-hidden="true" />}
+          <span>
+            <span className="block font-medium text-slate-800 dark:text-slate-100">
+              {op.orderNumber}
+              {op.extrusionOrderRef && <span className="ml-1 font-normal">· Orden de extrusión {op.extrusionOrderRef}</span>}
+            </span>
+            <span className="block text-xs text-slate-500 dark:text-slate-400">{nameWithMeasure(op.product)}</span>
+            {op.client && <span className="block text-xs font-medium text-sky-800 dark:text-sky-300">Para {op.client.name}</span>}
+          </span>
+        </span>
+        <span className="text-right">
+          <span className="block font-semibold text-slate-800 dark:text-slate-100">{kg} kg</span>
+          <span className="block text-xs text-slate-500 dark:text-slate-400">
+            {rolls.length} rollos · {open ? "ocultar" : "ver rollos"}
+          </span>
+        </span>
+      </button>
+      {open && <ul className="divide-y divide-slate-100 dark:divide-slate-700 border-t border-slate-100 dark:border-slate-700 pl-4">{rolls.map(row)}</ul>}
+    </li>
+  );
+}
+
+/** Agrupa los rollos de una bodega por OP, en el orden en que llegan. */
+function groupByOrder(items: WarehouseRoll[]): WarehouseRoll[][] {
+  const groups = new Map<number, WarehouseRoll[]>();
+  for (const r of items) {
+    const g = groups.get(r.productionOrder.id);
+    if (g) g.push(r);
+    else groups.set(r.productionOrder.id, [r]);
+  }
+  return [...groups.values()];
+}
+
 export default function InventarioBodegas() {
   const { user } = useAuth();
   const canCount = !!user && (PRODUCCION_GESTION as UserRole[]).includes(user.role);
@@ -384,13 +457,13 @@ export default function InventarioBodegas() {
                   </div>
                   {w.items.length > 0 ? (
                     <ul className="divide-y divide-slate-100 dark:divide-slate-700">
-                      {w.items.map((r) => (
-                        <RollRow
-                          key={r.rollId}
-                          roll={r}
+                      {groupByOrder(w.items).map((rolls) => (
+                        <OrderGroup
+                          key={rolls[0].productionOrder.id}
+                          rolls={rolls}
                           canCount={canCount}
                           staleDays={data.staleDays}
-                          located={located?.code === r.code ? located : null}
+                          located={located}
                         />
                       ))}
                     </ul>

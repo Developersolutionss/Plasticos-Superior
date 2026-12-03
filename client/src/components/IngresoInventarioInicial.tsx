@@ -12,9 +12,11 @@ import { WAREHOUSE_LABELS, warehousePhrase, type RollWarehouse } from "../opTemp
 interface Row {
   weight: string;
   ticket: string;
+  /** Quién lo extruyó (columna EXTRUSOR de la planilla), opcional. */
+  operator: string;
 }
 
-const emptyRow = (): Row => ({ weight: "", ticket: "" });
+const emptyRow = (): Row => ({ weight: "", ticket: "", operator: "" });
 // Sin ancho: cada uso pone el suyo (w-full vs. el ancho fijo del peso) —
 // con w-full acá, el peso se comía toda la fila y el tiquete quedaba aplastado.
 const inputBase = "border rounded px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100";
@@ -42,14 +44,24 @@ export default function IngresoInventarioInicial({ defaultWarehouse, onClose }: 
   // producto y cliente sin derivar, se ofrece (y se elige sola) para no
   // partir una misma orden en varias OPs.
   const [targetOrder, setTargetOrder] = useState<string>("");
+  // N° de la orden de extrusión de su planilla (ej. 4105) y el día: los rollos
+  // de una misma orden quedan juntos en una OP y se sabe de dónde salió cada
+  // uno (pedido del cliente 2026-12-03).
+  const [extrusionOrderRef, setExtrusionOrderRef] = useState("");
+  const [extrusionDate, setExtrusionDate] = useState("");
   const { data: openOrders } = useQuery({
     queryKey: ["openingStockOrders", productId, clientId],
     queryFn: () => api.getOpeningStockOrders(Number(productId), clientId ? Number(clientId) : undefined),
     enabled: !!productId,
   });
+  // Se elige sola la OP de esa misma orden de extrusión; con otro número (o
+  // una orden sin número) va a una OP nueva.
+  const ref = extrusionOrderRef.trim();
   useEffect(() => {
-    setTargetOrder(openOrders && openOrders.length > 0 ? String(openOrders[0].id) : "");
-  }, [openOrders]);
+    const list = openOrders ?? [];
+    const match = ref ? list.find((o) => o.extrusionOrderRef === ref) : list.find((o) => !o.extrusionOrderRef);
+    setTargetOrder(match ? String(match.id) : "");
+  }, [openOrders, ref]);
   const [rows, setRows] = useState<Row[]>([emptyRow()]);
   const [notes, setNotes] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -87,7 +99,7 @@ export default function IngresoInventarioInicial({ defaultWarehouse, onClose }: 
 
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (!productId) return setError("Elegí el producto");
+    if (!productId) return setError("Elegí el producto final de estos rollos");
     if (filled.length === 0) return setError("Agregá al menos un rollo con su peso");
     const bad = filled.findIndex((r) => !(Number(r.weight) > 0));
     if (bad >= 0) return setError(`Falta el peso (kg) del rollo ${rows.indexOf(filled[bad]) + 1}`);
@@ -98,9 +110,11 @@ export default function IngresoInventarioInicial({ defaultWarehouse, onClose }: 
         productId: Number(productId),
         clientId: clientId ? Number(clientId) : undefined,
         warehouse,
-        rolls: filled.map((r) => ({ weightKg: Number(r.weight), ticket: r.ticket.trim() || undefined })),
+        rolls: filled.map((r) => ({ weightKg: Number(r.weight), ticket: r.ticket.trim() || undefined, operator: r.operator.trim() || undefined })),
         notes: notes.trim() || undefined,
         orderId: targetOrder ? Number(targetOrder) : undefined,
+        extrusionOrderRef: ref || undefined,
+        extrusionDate: extrusionDate || undefined,
       });
       setResult(res);
       queryClient.invalidateQueries({ queryKey: ["openingStockOrders"] });
@@ -149,8 +163,8 @@ export default function IngresoInventarioInicial({ defaultWarehouse, onClose }: 
             <PackagePlus size={18} aria-hidden="true" /> Ingresar rollos que ya están en bodega
           </h2>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Para los rollos de Extrusión que ya tienen en bodega con su tiquete. No hace falta QR: elegí el producto, la bodega y escribí el
-            peso y el tiquete de cada rollo.
+            Para los rollos de Extrusión que ya tienen en bodega con su tiquete. Entran como <strong>material</strong> en la bodega (no como
+            producto terminado) y no hace falta QR: en Impresión o Sellado se eligen tocando el rollo.
           </p>
         </div>
         <button type="button" onClick={onClose} aria-label="Cerrar" className="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200">
@@ -176,8 +190,8 @@ export default function IngresoInventarioInicial({ defaultWarehouse, onClose }: 
             ))}
           </ul>
           <p className="text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950 rounded px-3 py-2">
-            Imprimí las etiquetas ahora y pegá cada una en el rollo de su tiquete: el operario la escanea para consumir el rollo. Si alguna se
-            pierde, se reemite desde la OP. Para usarlos en Sellado (u otra estación), abrí la OP y tocá <strong>Derivar a Sellado</strong>.
+            Para usarlos en Impresión o Sellado, abrí la OP y tocá <strong>Derivar</strong>; ahí el operario elige cada rollo tocándolo (por su
+            tiquete), sin escanear. Las etiquetas con QR son opcionales.
           </p>
           <PrintOnPrinter station={result.warehouse} rolls={result.rolls.map((r) => ({ rollId: r.id, token: r.possessionToken }))} />
           <div className="flex flex-wrap gap-2">
@@ -198,8 +212,23 @@ export default function IngresoInventarioInicial({ defaultWarehouse, onClose }: 
       ) : (
         <form onSubmit={submit} className="space-y-3">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="block text-sm">
+              <span className="text-slate-600 dark:text-slate-300">N° de orden de extrusión (de la planilla)</span>
+              <input
+                className={`${input} mt-1`}
+                inputMode="numeric"
+                placeholder="Ej. 4105"
+                maxLength={40}
+                value={extrusionOrderRef}
+                onChange={(e) => setExtrusionOrderRef(e.target.value)}
+              />
+            </label>
+            <label className="block text-sm">
+              <span className="text-slate-600 dark:text-slate-300">Fecha de extrusión (opcional)</span>
+              <input type="date" className={`${input} mt-1`} value={extrusionDate} onChange={(e) => setExtrusionDate(e.target.value)} />
+            </label>
             <label className="block text-sm sm:col-span-2">
-              <span className="text-slate-600 dark:text-slate-300">Producto</span>
+              <span className="text-slate-600 dark:text-slate-300">Producto final (lo que se va a fabricar con estos rollos)</span>
               <input
                 type="search"
                 className={`${input} mt-1`}
@@ -209,7 +238,7 @@ export default function IngresoInventarioInicial({ defaultWarehouse, onClose }: 
                 onChange={(e) => setSearch(e.target.value)}
               />
               <select className={`${input} mt-2`} aria-label="Producto" value={productId} onChange={(e) => setProductId(e.target.value)}>
-                <option value="">{visibleProducts.length ? "Elegí el producto…" : "Ningún producto coincide"}</option>
+                <option value="">{visibleProducts.length ? "Elegí el producto final…" : "Ningún producto coincide"}</option>
                 {visibleProducts.map((p: any) => (
                   <option key={p.id} value={p.id}>
                     {nameWithMeasure(p)} ({p.sku})
@@ -247,7 +276,9 @@ export default function IngresoInventarioInicial({ defaultWarehouse, onClose }: 
                 <label key={o.id} className="flex items-center gap-2 text-slate-700 dark:text-slate-200">
                   <input type="radio" name="targetOrder" checked={targetOrder === String(o.id)} onChange={() => setTargetOrder(String(o.id))} />
                   <span>
-                    Sumar a <strong>{o.orderNumber}</strong> ({o.rollCount} {o.rollCount === 1 ? "rollo" : "rollos"} · {o.totalKg} kg)
+                    Sumar a <strong>{o.orderNumber}</strong>
+                    {o.extrusionOrderRef && <> · orden de extrusión <strong>{o.extrusionOrderRef}</strong></>} ({o.rollCount}{" "}
+                    {o.rollCount === 1 ? "rollo" : "rollos"} · {o.totalKg} kg)
                   </span>
                 </label>
               ))}
@@ -285,6 +316,15 @@ export default function IngresoInventarioInicial({ defaultWarehouse, onClose }: 
                   maxLength={60}
                   value={r.ticket}
                   onChange={(e) => setRow(i, { ticket: e.target.value })}
+                  onKeyDown={(e) => handleRowKey(e, i)}
+                />
+                <input
+                  className={`${inputBase} w-24 sm:w-32 shrink-0`}
+                  placeholder="Extrusor"
+                  aria-label={`Extrusor del rollo ${i + 1}`}
+                  maxLength={60}
+                  value={r.operator}
+                  onChange={(e) => setRow(i, { operator: e.target.value })}
                   onKeyDown={(e) => handleRowKey(e, i)}
                 />
                 <button

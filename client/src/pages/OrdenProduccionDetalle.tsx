@@ -106,9 +106,13 @@ interface ColorRow {
 interface AvailableSourceRoll {
   id: number;
   code: string;
+  /** N° de tiquete (rollos de inventario inicial) o etiqueta. */
+  label: string | null;
   remainingKg: number;
   status: "en_bodega" | "en_transito";
   carrierName: string | null;
+  /** Inventario inicial: se elige tocándolo, sin escanear QR. */
+  noQr?: boolean;
 }
 
 /** Un rollo madre escaneado, con el saldo que le quedaba al momento del
@@ -1065,9 +1069,10 @@ export default function OrdenProduccionDetalle() {
   async function applyScannedSourceRoll(code: string, token: string): Promise<void> {
     const roll = await api.getProductionRollByCode(code, token, station);
     // by-code acepta un código sin token (sirve para consultar), pero para
-    // consumirlo como insumo el servidor siempre exige el token: se avisa ya
-    // al escanear y no recién al guardar la fila.
-    if (!token) {
+    // consumirlo como insumo el servidor exige el token -- salvo los rollos
+    // del inventario inicial, que no tienen etiqueta con QR y se eligen
+    // tocándolos en la lista (pedido del cliente 2026-12-03).
+    if (!token && !roll.productionOrder?.openingStock) {
       throw new Error(`El código ${code} no trae el token de posesión — escaneá el QR impreso en la etiqueta del rollo, o tipeá el código completo (${code}-TOKEN)`);
     }
     const chip: SourceRollChip = {
@@ -1719,6 +1724,11 @@ export default function OrdenProduccionDetalle() {
             {order.openingStock && (
               <span className="block text-[11px] text-sky-800 dark:text-sky-300">Inventario inicial: rollos que ya estaban en bodega</span>
             )}
+            {(order.extrusionOrderRef ?? order.parent?.extrusionOrderRef) && (
+              <span className="block text-[11px] text-slate-600 dark:text-slate-300">
+                Orden de extrusión: <strong>{order.extrusionOrderRef ?? order.parent?.extrusionOrderRef}</strong>
+              </span>
+            )}
           </div>
           <div className={`${cellBorder} p-2`}>
             <span className={cellLabel} title="A qué cliente se despacha esta OP al aprobarse en Calidad -- vacío = entra a stock general (estantería)">
@@ -2209,12 +2219,36 @@ export default function OrdenProduccionDetalle() {
                       : "border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 bg-white dark:bg-slate-900"
                   }`}
                 >
-                  <strong>{r.code}</strong> · {r.remainingKg} kg
-                  {r.status === "en_bodega" ? (canOperate ? " · en tu bodega" : " · en la bodega") : ` · en camino (lo lleva ${r.carrierName})`}
+                  {r.noQr && r.status === "en_bodega" && canOperate ? (
+                    // Inventario inicial: sin QR, se elige tocándolo.
+                    <button
+                      type="button"
+                      onClick={() => handleScanAny(r.code)}
+                      disabled={sourceRolls.some((s) => s.id === r.id)}
+                      className="text-left hover:underline disabled:opacity-60 disabled:no-underline"
+                      title="Usar este rollo en la fila"
+                    >
+                      <strong>{r.code}</strong>
+                      {r.label && r.label !== r.code && <> · tiquete <strong>{r.label}</strong></>} · {r.remainingKg} kg
+                      {sourceRolls.some((s) => s.id === r.id) ? " · en la fila" : " · tocar para usar"}
+                    </button>
+                  ) : (
+                    <>
+                      <strong>{r.code}</strong>
+                      {r.label && r.label !== r.code && <> · tiquete <strong>{r.label}</strong></>} · {r.remainingKg} kg
+                      {r.status === "en_bodega" ? (canOperate ? " · en tu bodega" : " · en la bodega") : ` · en camino (lo lleva ${r.carrierName})`}
+                    </>
+                  )}
                 </li>
               ))}
             </ul>
-            {canOperate && <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Escaneá el QR del rollo que vayas a montar al cargar la fila.</p>}
+            {canOperate && (
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {(order.availableSourceRolls as AvailableSourceRoll[]).some((r) => r.noQr)
+                  ? "Tocá el rollo (por su tiquete) que vayas a montar al cargar la fila."
+                  : "Escaneá el QR del rollo que vayas a montar al cargar la fila."}
+              </p>
+            )}
           </div>
         )}
 

@@ -773,6 +773,10 @@ model ProductionOrder {
   /// /production-orders/opening-stock). No es producción del período: no
   /// suma a los kg producidos del dashboard.
   openingStock        Boolean               @default(false) @map("opening_stock")
+  /// N° de la orden de extrusión de su planilla (ej. 4105) de un ingreso de
+  /// inventario inicial: con él se agrupan los rollos de una misma orden y se
+  /// ve de dónde salió cada uno (pedido del cliente 2026-12-03).
+  extrusionOrderRef   String?               @map("extrusion_order_ref")
   specs               Json?
   notes               String?
   parentOrderId       Int?                  @map("parent_order_id")

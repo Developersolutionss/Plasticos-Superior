@@ -283,7 +283,7 @@ describe("InventarioBodegas", () => {
 
     // Sin peso no deja guardar.
     await user.click(screen.getByRole("button", { name: /^Ingresar/ }));
-    expect(screen.getByText("Elegí el producto")).toBeInTheDocument();
+    expect(screen.getByText("Elegí el producto final de estos rollos")).toBeInTheDocument();
 
     await user.type(screen.getByRole("searchbox", { name: "Buscar producto" }), "24 07");
     const productSelect = screen.getByRole("combobox", { name: "Producto" });
@@ -362,5 +362,26 @@ describe("InventarioBodegas", () => {
     await user.type(screen.getByRole("spinbutton", { name: "Peso del rollo 1 (kg)" }), "10");
     await user.click(screen.getByRole("button", { name: "Ingresar 1 rollo" }));
     expect(api.createOpeningStock).toHaveBeenCalledWith(expect.objectContaining({ orderId: undefined }));
+  });
+  it("los rollos de una misma orden se ven juntos (OP y orden de extrusión) y se despliegan al tocarla", async () => {
+    const op5 = { id: 5, orderNumber: "OP-00005", extrusionOrderRef: "4105", openingStock: true, product: { name: "Bolsa manigueta", sku: "BUL-003" }, client: { id: 1, name: "AGROPECUARIA LA SEVILLANA" } };
+    const inv = structuredClone(INVENTORY) as any;
+    inv.warehouses.find((w: any) => w.station === "impresion").items = [
+      roll({ rollId: 11, code: "EXT-5", label: "44801", remainingKg: 33.5, productionOrder: op5 }),
+      roll({ rollId: 12, code: "EXT-6", label: "44810", remainingKg: 36.4, productionOrder: op5 }),
+      roll({ rollId: 13, code: "EXT-7", label: "44829", remainingKg: 39.2, productionOrder: op5 }),
+    ];
+    vi.mocked(api.getWarehouseInventory).mockResolvedValue(inv);
+    renderPage("gerente_produccion");
+    const user = userEvent.setup();
+    await screen.findByText("Bodega de Sellado");
+    const grupo = (await screen.findByText(/Orden de extrusión 4105/)).closest("button")!;
+    expect(grupo).toHaveTextContent("OP-00005");
+    expect(grupo).toHaveTextContent("109.1 kg");
+    expect(grupo).toHaveTextContent("3 rollos");
+    expect(screen.queryByText("EXT-6")).not.toBeInTheDocument();
+    await user.click(grupo);
+    expect(screen.getByText("EXT-6")).toBeInTheDocument();
+    expect(screen.getByText("(44810)")).toBeInTheDocument();
   });
 });

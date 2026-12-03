@@ -1852,6 +1852,59 @@ describe("órdenes de producción · una OP por proceso (derivación, rollos, ca
     }
   });
 
+  it("inventario inicial con orden de extrusión (planilla): agrupa por orden, guarda extrusor y fecha, y sus rollos se usan sin QR", async () => {
+    const ingresar = (body: object) =>
+      fetch(`${baseUrl}/api/production-orders/opening-stock`, { method: "POST", headers: headersFor("produccion"), body: JSON.stringify(body) });
+    const ids: number[] = [];
+    const ref = `41${Date.now() % 100000}`;
+    try {
+      const a = await ingresar({
+        productId,
+        warehouse: "impresion",
+        extrusionOrderRef: ref,
+        extrusionDate: "2026-07-06",
+        rolls: [{ weightKg: 38.2, ticket: `T${ref}a`, operator: "José" }, { weightKg: 37.4, ticket: `T${ref}b`, operator: "Froilán" }],
+      });
+      assert.equal(a.status, 201);
+      const ab = (await a.json()) as { order: { id: number }; rolls: { id: number }[] };
+      ids.push(ab.order.id);
+      const op = await prisma.productionOrder.findUniqueOrThrow({ where: { id: ab.order.id }, include: { rolls: { orderBy: { id: "asc" } } } });
+      assert.equal(op.extrusionOrderRef, ref);
+      assert.deepEqual(op.rolls.map((r) => r.operatorName), ["José", "Froilán"]);
+      assert.equal(op.rolls[0].date.toISOString().slice(0, 10), "2026-07-06");
+
+      const cands = (await (await fetch(`${baseUrl}/api/production-orders/opening-stock-orders?productId=${productId}`, { headers: headersFor("produccion") })).json()) as any[];
+      assert.equal(cands.find((c) => c.id === ab.order.id)?.extrusionOrderRef, ref);
+      const otra = await ingresar({ productId, warehouse: "impresion", extrusionOrderRef: "9999", rolls: [{ weightKg: 5 }], orderId: ab.order.id });
+      assert.equal(otra.status, 400, "no se mezclan órdenes de extrusión distintas");
+
+      // Derivada a Impresión: el rollo del inventario inicial se usa sin token (no tiene QR).
+      const der = await fetch(`${baseUrl}/api/production-orders/${ab.order.id}/derive`, { method: "POST", headers: headersFor("produccion"), body: JSON.stringify({ station: "impresion" }) });
+      assert.equal(der.status, 201);
+      const child = (await der.json()) as { id: number };
+      ids.unshift(child.id);
+      const detalle = (await (await fetch(`${baseUrl}/api/production-orders/${child.id}`, { headers: headersFor("operario_impresion") })).json()) as any;
+      const chip = detalle.availableSourceRolls.find((r: any) => r.id === ab.rolls[0].id);
+      assert.equal(chip.noQr, true);
+      assert.equal(chip.label, `T${ref}a`, "el recuadro muestra el tiquete");
+      assert.equal(detalle.parent.extrusionOrderRef, ref);
+      const fila = await fetch(`${baseUrl}/api/production-orders/${child.id}/rolls`, {
+        method: "POST",
+        headers: headersFor("operario_impresion"),
+        body: JSON.stringify({ weightKg: 38, wasteKg: 0.2, sourceRollId: ab.rolls[0].id, details: { etiquetaExt: `T${ref}a`, pesoExt: 38.2 } }),
+      });
+      assert.equal(fila.status, 201, "sin QR ni token");
+    } finally {
+      for (const id of ids) {
+        const rolls = await prisma.productionRoll.findMany({ where: { productionOrderId: id }, select: { id: true } });
+        const rid = rolls.map((r) => r.id);
+        await prisma.rollConsumption.deleteMany({ where: { OR: [{ rollId: { in: rid } }, { sourceRollId: { in: rid } }] } }).catch(() => {});
+        await prisma.productionRoll.deleteMany({ where: { productionOrderId: id } }).catch(() => {});
+        await prisma.productionOrder.delete({ where: { id } }).catch(() => {});
+      }
+    }
+  });
+
   it("QR de muestra para la prueba de impresión: lo pide cualquier operario (va antes de /:id)", async () => {
     const res = await fetch(`${baseUrl}/api/production-orders/label-sample-qr`, { headers: headersFor("operario_sellado") });
     assert.equal(res.status, 200);

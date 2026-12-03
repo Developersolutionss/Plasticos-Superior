@@ -294,7 +294,7 @@ productionOrdersRouter.get("/rolls/by-code/:code", async (req, res) => {
     where: rollWhere,
     include: {
       createdBy: { select: { name: true } },
-      productionOrder: { select: { id: true, orderNumber: true, station: true, product: { select: { name: true, sku: true } } } },
+      productionOrder: { select: { id: true, orderNumber: true, station: true, openingStock: true, product: { select: { name: true, sku: true } } } },
     },
   });
   if (!roll) return res.status(404).json({ error: "Rollo no encontrado" });
@@ -513,12 +513,13 @@ productionOrdersRouter.get("/opening-stock-orders", requireProduccionGestion, as
     },
     orderBy: { id: "desc" },
     take: 20,
-    select: { id: true, orderNumber: true, createdAt: true, rolls: { select: { weightKg: true } } },
+    select: { id: true, orderNumber: true, extrusionOrderRef: true, createdAt: true, rolls: { select: { weightKg: true } } },
   });
   res.json(
     orders.map((o) => ({
       id: o.id,
       orderNumber: o.orderNumber,
+      extrusionOrderRef: o.extrusionOrderRef,
       createdAt: o.createdAt,
       rollCount: o.rolls.length,
       totalKg: Math.round(o.rolls.reduce((acc, r) => acc + Number(r.weightKg), 0) * 100) / 100,
@@ -620,7 +621,7 @@ productionOrdersRouter.get("/:id", async (req, res) => {
       // totales reales de "Orden de Extrusión/Impresión" (kilos y rollos
       // que produjo la OP padre) sin que nadie los tipee a mano.
       parent: {
-        select: { id: true, orderNumber: true, station: true, status: true, rolls: { select: { weightKg: true } } },
+        select: { id: true, orderNumber: true, station: true, status: true, extrusionOrderRef: true, rolls: { select: { weightKg: true } } },
       },
       // orderBy explícito: sin esto Prisma no garantiza que vengan en el
       // orden real en que Gestión las fue derivando (ej. "Deriva en" podía
@@ -705,6 +706,8 @@ async function availableParentRolls(order: {
 }) {
   if (!order.parent || !order.station || !["pendiente", "en_proceso"].includes(order.status)) return [];
   const station = order.station as OpStation;
+  // Rollos de inventario inicial: se eligen tocando la lista, sin QR.
+  const noQr = !!(await prisma.productionOrder.findUnique({ where: { id: order.parent.id }, select: { openingStock: true } }))?.openingStock;
   // Pocas consultas fijas, no una por rollo (una OP padre puede tener
   // cientos): misma lógica que getRollLocation y remainingSourceKg, pero en
   // lote — igual que GET /roll-transfers/inventory.
@@ -751,6 +754,7 @@ async function availableParentRolls(order: {
       remainingKg: Math.round((Number(r.weightKg) - (consumedBy.get(r.id) ?? 0) + (adjustedBy.get(r.id) ?? 0)) * 100) / 100,
       status: status!,
       carrierName: status === "en_transito" ? last!.carrierName : null,
+      noQr,
     }))
     .filter((r) => r.remainingKg > 0);
 }
@@ -831,11 +835,17 @@ const openingStockSchema = z.object({
       z.object({
         weightKg: z.number().positive().max(100_000),
         ticket: z.string().trim().max(60).optional(),
+        /** Quién lo extruyó (columna EXTRUSOR de su planilla). */
+        operator: z.string().trim().max(60).optional(),
       })
     )
     .min(1, "Agregá al menos un rollo")
     .max(200, "Máximo 200 rollos por ingreso"),
   notes: z.string().trim().max(500).optional(),
+  /** N° de la orden de extrusión de su planilla (ej. 4105). */
+  extrusionOrderRef: z.string().trim().max(40).optional(),
+  /** Día en que se extruyeron (YYYY-MM-DD); sin dato, hoy. */
+  extrusionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Fecha inválida").optional(),
   /** Sumar los rollos a una OP de inventario inicial ya cargada (mismo
    * producto y cliente, todavía sin derivar) en vez de crear otra: los
    * rollos de una misma orden se cargan de a poco (pedido del cliente
@@ -874,9 +884,19 @@ productionOrdersRouter.post("/opening-stock", requireProduccionGestion, async (r
   if (data.orderId) {
     const target = await prisma.productionOrder.findUnique({
       where: { id: data.orderId },
-      select: { openingStock: true, productId: true, clientId: true, orderNumber: true, derivedOrders: { where: { status: { not: "cancelada" } }, select: { id: true } } },
+      select: {
+        openingStock: true,
+        productId: true,
+        clientId: true,
+        orderNumber: true,
+        extrusionOrderRef: true,
+        derivedOrders: { where: { status: { not: "cancelada" } }, select: { id: true } },
+      },
     });
     if (!target || !target.openingStock) return res.status(404).json({ error: "OP de inventario inicial no encontrada" });
+    if (data.extrusionOrderRef && target.extrusionOrderRef && target.extrusionOrderRef !== data.extrusionOrderRef) {
+      return res.status(400).json({ error: `${target.orderNumber} es de la orden de extrusión ${target.extrusionOrderRef}, no de la ${data.extrusionOrderRef}` });
+    }
     if (target.productId !== product.id) return res.status(400).json({ error: `${target.orderNumber} es de otro producto` });
     if ((target.clientId ?? null) !== (data.clientId ?? null)) return res.status(400).json({ error: `${target.orderNumber} es para otro cliente` });
     if (target.derivedOrders.length) {
@@ -923,7 +943,10 @@ productionOrdersRouter.post("/opening-stock", requireProduccionGestion, async (r
         await tx.$queryRaw`SELECT id FROM production_orders WHERE id = ${data.orderId} FOR UPDATE`;
         const derived = await tx.productionOrder.count({ where: { parentOrderId: data.orderId, status: { not: "cancelada" } } });
         if (derived > 0) throw new OpeningOrderChangedError();
-        order = await tx.productionOrder.update({ where: { id: data.orderId }, data: { quantityPlanned: { increment: totalKg } } });
+        order = await tx.productionOrder.update({
+          where: { id: data.orderId },
+          data: { quantityPlanned: { increment: totalKg }, ...(data.extrusionOrderRef ? { extrusionOrderRef: data.extrusionOrderRef } : {}) },
+        });
       } else {
       const orderNumber = await nextOrderNumber(tx);
       order = await tx.productionOrder.create({
@@ -937,6 +960,7 @@ productionOrdersRouter.post("/opening-stock", requireProduccionGestion, async (r
           status: "finalizada",
           isFinalStage: false,
           openingStock: true,
+          extrusionOrderRef: data.extrusionOrderRef || undefined,
           specs: Object.keys(specs).length ? (specs as Prisma.InputJsonValue) : undefined,
           notes: data.notes ? `Inventario inicial · ${data.notes}` : "Inventario inicial (rollos que ya estaban en bodega)",
           createdById: req.user!.userId,
@@ -946,6 +970,8 @@ productionOrdersRouter.post("/opening-stock", requireProduccionGestion, async (r
 
       let stationSequence = await nextStationSequence(tx, "extrusion");
       const now = new Date();
+      // Fecha de extrusión de la planilla (al mediodía de Colombia) o hoy.
+      const rollDate = data.extrusionDate ? new Date(`${data.extrusionDate}T12:00:00-05:00`) : now;
       const created: { id: number; code: string; ticket: string | null; weightKg: number; possessionToken: string }[] = [];
       for (const r of data.rolls) {
         const code = `${ROLL_CODE_PREFIX.extrusion}-${stationSequence}`;
@@ -955,8 +981,8 @@ productionOrdersRouter.post("/opening-stock", requireProduccionGestion, async (r
             productionOrderId: order.id,
             station: "extrusion",
             stationSequence,
-            date: now,
-            operatorName: req.user!.name,
+            date: rollDate,
+            operatorName: r.operator || req.user!.name,
             label: r.ticket || undefined,
             weightKg: r.weightKg,
             notes: "Inventario inicial",
@@ -2183,7 +2209,13 @@ productionOrdersRouter.post("/:id/rolls", requireOperarios, async (req, res) => 
     }
     const tokenVisible = parsed.data.sourceRollTokens?.[String(sourceRollId)];
     const code = sourceRollCode(source);
-    if (!tokenVisible || !verifyPossessionToken(code, tokenVisible, source.possessionTokenHash)) {
+    // Los rollos del inventario inicial no tienen etiqueta con QR (se
+    // cargaron a mano con su tiquete): se eligen de la lista, sin escanear
+    // (pedido del cliente 2026-12-03). Los producidos en el sistema sí
+    // siguen exigiendo el QR.
+    const sourceIsOpeningStock = (await prisma.productionOrder.findUnique({ where: { id: source.productionOrderId }, select: { openingStock: true } }))
+      ?.openingStock;
+    if (!sourceIsOpeningStock && (!tokenVisible || !verifyPossessionToken(code, tokenVisible, source.possessionTokenHash))) {
       return res.status(403).json({ error: `Falta demostrar posesión física del rollo ${code} — escaneá su QR` });
     }
     sourceRollById.set(sourceRollId, { station: source.station as OpStation, stationSequence: source.stationSequence });
